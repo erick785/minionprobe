@@ -2,6 +2,12 @@
 
 **Local-first diagnostic, regression-testing, and human-approved patching CLI agent built on the OpenMinion 0.1 Python SDK (`openminion==0.1.27`).**
 
+- **Repository:** https://github.com/erick785/minionprobe
+- **OpenMinion Fork:** https://github.com/erick785/openminion
+- **Upstream OpenMinion Bug Reports & Fix PRs:**
+  - Issue [#1188](https://github.com/openminion/openminion/issues/1188) → Fix PR [#1190](https://github.com/openminion/openminion/pull/1190) (`fix(tools): avoid eager PEP 649 annotation evaluation in @tool on Python 3.14+`)
+  - Issue [#1189](https://github.com/openminion/openminion/issues/1189) → Fix PR [#1191](https://github.com/openminion/openminion/pull/1191) (`fix(config): validate action_policy.mode in _build_action_policy_config`)
+
 Built for **Cortensor Hackathon #5** to help OpenMinion & Cortensor agent builders catch misconfigurations, audit SQLite runtime databases, run repeatable YAML regression suites over durable sessions, and safely apply configuration fixes or repro scripts behind OpenMinion's `ActionPolicy` approval gate.
 
 ---
@@ -126,44 +132,68 @@ cp -r examples/broken_agent_project /tmp/demo_proj
 
 ---
 
-## 3-Minute Live Demo Script (for 1–5 Min Hackathon Video)
+## 5-Minute Live Demo & Video Checklist (1–5 Min Hackathon Video)
 
-Set your `.env` with a live model (`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `MODEL_NAME`), then run these 4 commands live on camera:
+### Step A — Configure `.env` (in repo root)
 
-1. **0:00–0:30 — Environment & Broken Project Audit (Read-Only):**
+Create `.env` from `.env.example` and populate your live OpenAI-compatible credentials (never commit `.env`):
+
+```bash
+cp .env.example .env
+```
+
+Set these exact keys in `.env`:
+```dotenv
+MINIONPROBE_PROVIDER=openai
+OPENAI_API_KEY=your-real-api-key
+OPENAI_BASE_URL=https://api.openai.com/v1
+MODEL_NAME=gpt-4.1-mini
+```
+*(Any OpenAI-compatible endpoint works — e.g. OpenRouter, Groq, DeepSeek, local vLLM — or switch `MINIONPROBE_PROVIDER` to `ollama` or `cortensor` using the keys in `.env.example`.)*
+
+### Step B — Pre-Recording Reset
+
+```bash
+rm -rf /tmp/minionprobe-live-demo && cp -r examples/broken_agent_project /tmp/minionprobe-live-demo
+```
+
+### Step C — Record These 4 Live Commands (3–4 Minutes Total)
+
+1. **0:00–0:45 — Version & Read-Only Agent Diagnosis (`min_scope="READ_ONLY"`):**
    ```bash
-   cp -r examples/broken_agent_project /tmp/minionprobe-live-demo
    .venv/bin/minionprobe version
    .venv/bin/minionprobe diagnose /tmp/minionprobe-live-demo --trace reports/live_diag.jsonl
    ```
-   *Highlight:* OpenMinion executes `@tool(min_scope="READ_ONLY")` tools with zero confirmation prompts and identifies all 4 issues (`ACTION_POLICY_INVALID_MODE`, `GATEWAY_TIMEOUT_TOO_LOW`, `RUNTIME_DEMO_MODE_MISMATCH`, `HARDCODED_API_KEY`).
+   *Show on screen:* OpenMinion executes `inspect_project_config` and `inspect_sqlite_databases` with zero confirmation prompts and reports all 4 issues (`ACTION_POLICY_INVALID_MODE`, `GATEWAY_TIMEOUT_TOO_LOW`, `RUNTIME_DEMO_MODE_MISMATCH`, `HARDCODED_API_KEY`).
 
-2. **0:30–1:15 — Guarded Write Rejected (Safe No-Op):**
+2. **0:45–1:30 — Human-in-the-Loop Safe Patch — REJECTED (Safe No-Op):**
    ```bash
    .venv/bin/minionprobe patch /tmp/minionprobe-live-demo
-   # At the OpenMinion ActionPolicy confirmation prompt, type: n
+   # When OpenMinion ActionPolicy prompts "Approve this write operation? [y/N]:", type: n
    ```
-   *Highlight:* OpenMinion's `PolicyCtl` intercepts `apply_config_patch` (`WRITE_SAFE`), fails closed immediately, and leaves `agents.json` untouched.
+   *Show on screen:* OpenMinion's `PolicyCtl` intercepts `apply_config_patch` (`WRITE_SAFE`), fails closed (`Confirmation denied. The action was not run.`), and leaves `agents.json` untouched.
 
-3. **1:15–2:00 — Guarded Write Approved & Re-Audit (`BROKEN` -> `HEALTHY`):**
+3. **1:30–2:15 — Human-in-the-Loop Safe Patch — APPROVED (`BROKEN` → `HEALTHY`):**
    ```bash
    .venv/bin/minionprobe patch /tmp/minionprobe-live-demo
-   # At the OpenMinion ActionPolicy confirmation prompt, type: y
+   # When OpenMinion ActionPolicy prompts "Approve this write operation? [y/N]:", type: y
    .venv/bin/minionprobe diagnose /tmp/minionprobe-live-demo --static-only
    ```
-   *Highlight:* `.bak` backup created, config deep-merged, and project status transitions cleanly from `BROKEN` (4 findings) to `HEALTHY` (0 findings).
+   *Show on screen:* `.bak` backup created, patch applied, and project status transitions from `BROKEN` (4 findings) to `HEALTHY` (0 findings).
 
-4. **2:00–3:00 — Repeatable Regression Suite + JSONL Execution Trace:**
+4. **2:15–3:30 — Repeatable Live Regression Suite + JSONL Execution Trace:**
    ```bash
    .venv/bin/minionprobe regress suites/live_model_regression.yaml --target /tmp/minionprobe-live-demo
    head -n 5 reports/regression_trace.jsonl
    ```
-   *Highlight:* Durable SQLite session resume (`resume=True`), read-only tool execution, write rejection & approval verification, and structured Markdown + JSONL trace artifacts.
+   *Show on screen:* Live read-only tool call, durable SQLite session resume (`resume=True`), rejected & approved write gate verification, Markdown report (`reports/regression_report.md`), and structured JSONL trace (`reports/regression_trace.jsonl`).
 
 ---
 
 ## Hackathon #5 Submission Artifacts
 
+- **Published Repo:** https://github.com/erick785/minionprobe
+- **Submission PR Target:** https://github.com/cortensor/community-projects
 - [`BUILDING_BLOCKS_TESTED.md`](BUILDING_BLOCKS_TESTED.md) — Exact `openminion==0.1.27` building-block evaluation matrix, Python 3.14 vs 3.13 testing, SQLite DB inventory, and sanitized execution logs.
 - [`WHAT_WE_LEARNED.md`](WHAT_WE_LEARNED.md) — 8 concise, actionable engineering recommendations for the OpenMinion & Cortensor teams.
-- [`BUG_REPORTS_AND_FIXES.md`](BUG_REPORTS_AND_FIXES.md) — 3 original, reproducible bugs in `openminion==0.1.27` with exact root-cause source lines, minimal repros (`tests/test_sdk_bug_repros.py`), and tested unified diff patches ready for upstream Issues/PRs.
+- [`BUG_REPORTS_AND_FIXES.md`](BUG_REPORTS_AND_FIXES.md) — Upstream bug issues ([#1188](https://github.com/openminion/openminion/issues/1188), [#1189](https://github.com/openminion/openminion/issues/1189)) and tested fix PRs ([#1190](https://github.com/openminion/openminion/pull/1190), [#1191](https://github.com/openminion/openminion/pull/1191)) on `OpenMinion/openminion`, plus local repros in `tests/test_sdk_bug_repros.py`.
