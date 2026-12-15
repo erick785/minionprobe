@@ -12,6 +12,7 @@ build/
 # Local secrets & runtime artifacts
 .env
 .env.local
+agents.json.*.bak
 .minionprobe_runtime/
 .openminion/
 !examples/broken_agent_project/.openminion/
@@ -24,3 +25,4 @@ reports/
 *.db-wal
 *.db-shm
 .DS_Store
+!examples/broken_agent_project/.openminion/state/sessions.db

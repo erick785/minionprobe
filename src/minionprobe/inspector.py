@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
+import shutil
 import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from minionprobe.models import (
     ConfigFinding,
@@ -18,7 +20,7 @@ from minionprobe.models import (
     TraceSummary,
 )
 
-VALID_ACTION_POLICY_MODES = {"ask", "auto", "bypass", "disabled", "off", "log_only"}
+VALID_ACTION_POLICY_MODES = {"ask", "auto", "bypass"}
 KNOWN_PROVIDERS = {
     "openai",
     "anthropic",
@@ -29,14 +31,6 @@ KNOWN_PROVIDERS = {
     "cortensor",
     "echo",
 }
-EXPECTED_OPENMINION_DBS = (
-    "state/openminion.db",
-    "state/brain/brain.db",
-    "state/brain/sessions.db",
-    "policy/policy.db",
-    "memory/memory.db",
-    "telemetry/telemetry.db",
-)
 
 
 def inspect_environment() -> EnvironmentInfo:
@@ -79,12 +73,14 @@ def find_config_path(target_root: Path) -> Path | None:
     ]
     for candidate in candidates:
         if candidate.is_file():
-            return candidate
+            return candidate if candidate.resolve() == candidate.absolute() else None
     return None
 
 
 def inspect_config_file(
     config_path: Path,
+    *,
+    content: bytes | None = None,
 ) -> tuple[bool, str, str, list[ConfigFinding], list[dict[str, Any]]]:
     """Validate an OpenMinion agents.json file without modifying anything."""
     findings: list[ConfigFinding] = []
@@ -105,8 +101,8 @@ def inspect_config_file(
         return False, active_provider, action_policy_mode, findings, suggested_patches
 
     try:
-        raw = json.loads(config_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
+        raw = json.loads((content if content is not None else config_path.read_bytes()).decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         findings.append(
             ConfigFinding(
                 code="CONFIG_INVALID_JSON",
@@ -130,21 +126,22 @@ def inspect_config_file(
         )
         return False, active_provider, action_policy_mode, findings, suggested_patches
 
-    # Validate against OpenMinionConfig.from_dict when available
     config_valid = True
+    selected = None
+    parsed = None
     try:
-        from openminion import OpenMinionConfig
+        from openminion.base.config import OpenMinionConfig, resolve_default_agent_id
 
-        from_dict = getattr(OpenMinionConfig, "from_dict", None)
-        if callable(from_dict):
-            from_dict(raw)
+        parsed = OpenMinionConfig.from_dict(raw)
+        if raw.get("agents"):
+            selected = resolve_default_agent_id(parsed)
     except Exception as exc:
         config_valid = False
         findings.append(
             ConfigFinding(
                 code="CONFIG_SCHEMA_ERROR",
                 severity="error",
-                message=f"OpenMinionConfig rejected agents.json: {exc}",
+                message=f"SDK rejected config or default_agent ({type(exc).__name__}).",
                 field_path="$",
                 recommendation="Align field names and types with OpenMinion 0.1 schema.",
             )
@@ -164,9 +161,9 @@ def inspect_config_file(
             )
         )
     else:
-        first_agent = next(iter(agents.values()))
-        if isinstance(first_agent, dict):
-            active_provider = str(first_agent.get("provider") or "").strip().lower()
+        selected_agent = agents.get(selected)
+        if isinstance(selected_agent, dict):
+            active_provider = str(selected_agent.get("provider") or "").strip().lower()
             if not active_provider:
                 findings.append(
                     ConfigFinding(
@@ -218,6 +215,9 @@ def inspect_config_file(
         )
     else:
         action_policy_mode = str(action_policy.get("mode") or "").strip().lower()
+        mode = action_policy.get("mode")
+        if mode is None or isinstance(mode, str) and not mode.strip():
+            action_policy_mode = "auto"
         if action_policy_mode not in VALID_ACTION_POLICY_MODES:
             config_valid = False
             findings.append(
@@ -226,7 +226,12 @@ def inspect_config_file(
                     severity="error",
                     message=(
                         f"Invalid `action_policy.mode`={action_policy_mode!r}; "
-                        f"expected one of {sorted(VALID_ACTION_POLICY_MODES)}."
+                        f"expected {sorted(VALID_ACTION_POLICY_MODES)}. "
+                        + (
+                            "SDK 0.1.27 defaults unknown strings to auto."
+                            if isinstance(mode, str)
+                            else "Use a string."
+                        )
                     ),
                     field_path="action_policy.mode",
                     recommendation="Set `action_policy.mode` to `ask` or `auto`.",
@@ -240,7 +245,7 @@ def inspect_config_file(
                     "patch": {"action_policy": {"mode": "ask"}},
                 }
             )
-        elif action_policy_mode in {"bypass", "disabled", "off"}:
+        elif action_policy_mode == "bypass":
             findings.append(
                 ConfigFinding(
                     code="ACTION_POLICY_BYPASSED",
@@ -257,7 +262,7 @@ def inspect_config_file(
                 {
                     "id": "harden-action-policy",
                     "field": "action_policy.mode",
-                    "summary": "Harden `action_policy.mode` from bypass/disabled to `ask`.",
+                    "summary": "Harden `action_policy.mode` from bypass to `ask`.",
                     "patch": {
                         "action_policy": {
                             "mode": "ask",
@@ -345,32 +350,44 @@ def inspect_config_file(
         if active_provider == "cortensor":
             ccfg = providers.get("cortensor", {})
             if isinstance(ccfg, dict):
-                base_url = str(ccfg.get("base_url") or "")
-                timeout_s = ccfg.get("timeout_seconds", 0)
-                precommit_s = ccfg.get("precommit_timeout_seconds", 0)
+                from openminion.base.config.providers import CortensorProviderConfig
+
+                effective = parsed.providers.cortensor if parsed else CortensorProviderConfig()
+                base_url = str(ccfg.get("base_url", effective.base_url))
+                timeout_s = (
+                    effective.timeout_seconds
+                    if parsed
+                    else ccfg.get("timeout_seconds", effective.timeout_seconds)
+                )
+                precommit_s = (
+                    effective.precommit_timeout_seconds
+                    if parsed
+                    else ccfg.get("precommit_timeout_seconds", effective.precommit_timeout_seconds)
+                )
+                margin = max(effective.transport_timeout_buffer_seconds, 60)
                 if not base_url.startswith(("http://", "https://")):
                     findings.append(
                         ConfigFinding(
                             code="CORTENSOR_INVALID_BASE_URL",
                             severity="error",
-                            message=f"Cortensor `base_url` ({base_url!r}) must be an http(s) URL.",
+                            message="Cortensor `base_url` must be an http(s) URL.",
                             field_path="providers.cortensor.base_url",
                             recommendation="Set `providers.cortensor.base_url` to your Cortensor Router/Portal `/api/v2/completions` endpoint.",
                         )
                     )
                     config_valid = False
                 if isinstance(timeout_s, (int, float)) and isinstance(precommit_s, (int, float)):
-                    if timeout_s < precommit_s:
+                    if timeout_s < precommit_s + margin:
                         findings.append(
                             ConfigFinding(
                                 code="CORTENSOR_TIMEOUT_MISMATCH",
                                 severity="warning",
                                 message=(
-                                    f"Cortensor `timeout_seconds` ({timeout_s}s) is smaller than "
+                                    f"Cortensor `timeout_seconds` ({timeout_s}s) leaves insufficient headroom over "
                                     f"`precommit_timeout_seconds` ({precommit_s}s)."
                                 ),
                                 field_path="providers.cortensor.timeout_seconds",
-                                recommendation="Ensure `timeout_seconds >= precommit_timeout_seconds + 30`.",
+                                recommendation=f"Allow at least {precommit_s + margin}s for the completion payload.",
                             )
                         )
 
@@ -395,8 +412,42 @@ def inspect_config_file(
 
 
 def inspect_sqlite_database(db_path: Path, display_name: str) -> DatabaseHealth:
-    """Open one SQLite database strictly in read-only mode and verify integrity + schema."""
-    size_bytes = db_path.stat().st_size if db_path.exists() else 0
+    """Only open a private, stable copy. Skip uncheckpointed or changing sources."""
+
+    def skipped(reason: str) -> DatabaseHealth:
+        return DatabaseHealth(
+            name=display_name,
+            path=str(db_path),
+            size_bytes=0,
+            integrity_ok=False,
+            skipped=True,
+            integrity_detail=reason,
+        )
+
+    def state():
+        if db_path.resolve() != db_path.absolute():
+            raise ValueError("symlink")
+        for suffix in ("-wal", "-journal"):
+            sidecar = Path(str(db_path) + suffix)
+            if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size):
+                raise ValueError("pending WAL or journal")
+        st = db_path.stat()
+        return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    try:
+        before = state()
+        with tempfile.TemporaryDirectory(prefix="probe-db-") as temp:
+            snapshot = Path(temp) / "snapshot.db"
+            shutil.copyfile(db_path, snapshot)
+            if before != state():
+                return skipped("source changed during snapshot")
+            return _inspect_snapshot(snapshot, db_path, display_name)
+    except (ValueError, OSError) as exc:
+        return skipped(str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+
+
+def _inspect_snapshot(snapshot: Path, db_path: Path, display_name: str) -> DatabaseHealth:
+    size_bytes = snapshot.stat().st_size
     if size_bytes == 0:
         return DatabaseHealth(
             name=display_name,
@@ -407,7 +458,7 @@ def inspect_sqlite_database(db_path: Path, display_name: str) -> DatabaseHealth:
             error="SQLite file is empty",
         )
 
-    uri = f"file:{quote(str(db_path.resolve()))}?mode=ro"
+    uri = snapshot.resolve().as_uri() + "?mode=ro"
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
@@ -457,6 +508,8 @@ def inspect_project_databases(target_root: Path) -> list[DatabaseHealth]:
     """Discover and inspect all SQLite databases inside an OpenMinion project."""
     data_root = target_root / ".openminion"
     search_root = data_root if data_root.is_dir() else target_root
+    if search_root.is_symlink():
+        return []
     db_files: list[Path] = []
     for suffix in ("*.db", "*.sqlite", "*.sqlite3"):
         for path in sorted(search_root.rglob(suffix)):
@@ -467,7 +520,7 @@ def inspect_project_databases(target_root: Path) -> list[DatabaseHealth]:
     results: list[DatabaseHealth] = []
     for db_path in sorted(set(db_files)):
         try:
-            rel = str(db_path.relative_to(search_root))
+            rel = db_path.relative_to(search_root).as_posix()
         except ValueError:
             rel = db_path.name
         results.append(inspect_sqlite_database(db_path, rel))
@@ -485,26 +538,33 @@ def inspect_project_traces(target_root: Path) -> TraceSummary:
     total_events = 0
     malformed_lines = 0
     error_events = 0
+    checked = errors = 0
     for trace_file in trace_files[:50]:
-        try:
-            lines = trace_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
+        if trace_file.is_symlink() or not trace_file.is_file():
             continue
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                obj = json.loads(stripped)
-                total_events += 1
-                if isinstance(obj, dict):
-                    evt = str(obj.get("event_type") or obj.get("level") or "").lower()
-                    if "error" in evt or obj.get("error") or obj.get("error_type"):
-                        error_events += 1
-            except json.JSONDecodeError:
-                malformed_lines += 1
+        try:
+            with trace_file.open(encoding="utf-8", errors="replace") as stream:
+                for line in stream:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        malformed_lines += 1
+                        continue
+                    total_events += 1
+                    if isinstance(obj, dict):
+                        event = str(obj.get("event_type") or obj.get("level") or "").lower()
+                        if "error" in event or obj.get("error") or obj.get("error_type"):
+                            error_events += 1
+            checked += 1
+        except OSError:
+            errors += 1
 
     return TraceSummary(
+        files_checked=checked,
+        files_skipped=len(trace_files) - checked - errors,
+        read_errors=errors,
         files_found=len(trace_files),
         total_events=total_events,
         malformed_lines=malformed_lines,
@@ -519,6 +579,7 @@ def inspect_openminion_project(target_root: str | Path) -> ProjectDiagnosticRepo
     env_info = inspect_environment()
     config_path = find_config_path(root)
 
+    digest = None
     if config_path is None:
         config_valid = False
         active_provider = ""
@@ -534,17 +595,30 @@ def inspect_openminion_project(target_root: str | Path) -> ProjectDiagnosticRepo
         ]
         suggested_patches: list[dict[str, Any]] = []
     else:
+        try:
+            content = config_path.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+        except OSError:
+            content = b""
         (
             config_valid,
             active_provider,
             action_policy_mode,
             findings,
             suggested_patches,
-        ) = inspect_config_file(config_path)
+        ) = inspect_config_file(config_path, content=content)
 
     databases = inspect_project_databases(root)
     for db in databases:
-        if not db.integrity_ok:
+        if db.skipped or -1 in db.tables.values():
+            findings.append(
+                ConfigFinding(
+                    code="SQLITE_INCOMPLETE",
+                    severity="warning",
+                    message=f"{db.name}: {db.integrity_detail if db.skipped else 'table count unavailable'}",
+                )
+            )
+        if not db.skipped and not db.integrity_ok:
             findings.append(
                 ConfigFinding(
                     code="SQLITE_INTEGRITY_FAILED",
@@ -556,6 +630,14 @@ def inspect_openminion_project(target_root: str | Path) -> ProjectDiagnosticRepo
             )
 
     traces = inspect_project_traces(root)
+    if traces.read_errors or traces.files_skipped:
+        findings.append(
+            ConfigFinding(
+                code="TRACE_INCOMPLETE",
+                severity="warning",
+                message=f"Trace errors: {traces.read_errors}, skipped: {traces.files_skipped}",
+            )
+        )
     if traces.malformed_lines > 0:
         findings.append(
             ConfigFinding(
@@ -573,6 +655,7 @@ def inspect_openminion_project(target_root: str | Path) -> ProjectDiagnosticRepo
 
     return ProjectDiagnosticReport(
         target_root=str(root),
+        config_sha256=digest,
         config_path=str(config_path) if config_path else None,
         config_valid=config_valid,
         active_provider=active_provider,

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 ProviderName = Literal["openai", "ollama", "cortensor", "echo"]
 
@@ -36,16 +36,11 @@ def load_provider_settings(
     api_key_override: str | None = None,
 ) -> ProbeProviderSettings:
     """Load provider settings from .env and process environment variables."""
-    if env_file is not None:
-        load_dotenv(dotenv_path=Path(env_file), override=False)
-    else:
-        load_dotenv(override=False)
-
-    raw_provider = (
-        provider_override
-        or os.environ.get("MINIONPROBE_PROVIDER")
-        or "openai"
-    ).strip().lower()
+    path = Path(env_file).expanduser() if env_file else Path.cwd() / ".env"
+    if env_file is not None and not path.is_file():
+        raise ValueError(f"Missing --env-file: {path}")
+    env = {**{k: v for k, v in dotenv_values(path).items() if v is not None}, **os.environ}
+    raw_provider = (provider_override or env.get("MINIONPROBE_PROVIDER") or "openai").strip().lower()
     if raw_provider not in {"openai", "ollama", "cortensor", "echo"}:
         raise ValueError(
             f"Unsupported provider {raw_provider!r}. Choose from: openai, ollama, cortensor, echo."
@@ -54,20 +49,13 @@ def load_provider_settings(
 
     if provider == "openai":
         model = (
-            model_override
-            or os.environ.get("MODEL_NAME")
-            or os.environ.get("OPENAI_MODEL")
-            or "gpt-4.1-mini"
+            model_override or env.get("MODEL_NAME") or env.get("OPENAI_MODEL") or "gpt-4.1-mini"
         ).strip()
         base_url = (
-            base_url_override
-            or os.environ.get("OPENAI_BASE_URL")
-            or "https://api.openai.com/v1"
+            base_url_override or env.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
         ).strip()
         api_key = (
-            api_key_override
-            if api_key_override is not None
-            else os.environ.get("OPENAI_API_KEY", "")
+            api_key_override if api_key_override is not None else env.get("OPENAI_API_KEY", "")
         ).strip()
         return ProbeProviderSettings(
             provider="openai",
@@ -75,25 +63,16 @@ def load_provider_settings(
             base_url=base_url,
             api_key=api_key,
             api_key_env="OPENAI_API_KEY",
-            timeout_seconds=int(os.environ.get("MINIONPROBE_TIMEOUT_SECONDS", "60")),
+            timeout_seconds=int(env.get("MINIONPROBE_TIMEOUT_SECONDS", "60")),
         )
 
     if provider == "ollama":
         model = (
-            model_override
-            or os.environ.get("OLLAMA_MODEL")
-            or os.environ.get("MODEL_NAME")
-            or "llama3.1"
+            model_override or env.get("OLLAMA_MODEL") or env.get("MODEL_NAME") or "llama3.1"
         ).strip()
-        base_url = (
-            base_url_override
-            or os.environ.get("OLLAMA_BASE_URL")
-            or "http://127.0.0.1:11434"
-        ).strip()
+        base_url = (base_url_override or env.get("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").strip()
         api_key = (
-            api_key_override
-            if api_key_override is not None
-            else os.environ.get("OLLAMA_API_KEY", "")
+            api_key_override if api_key_override is not None else env.get("OLLAMA_API_KEY", "")
         ).strip()
         return ProbeProviderSettings(
             provider="ollama",
@@ -101,34 +80,29 @@ def load_provider_settings(
             base_url=base_url,
             api_key=api_key,
             api_key_env="OLLAMA_API_KEY",
-            timeout_seconds=int(os.environ.get("MINIONPROBE_TIMEOUT_SECONDS", "90")),
+            timeout_seconds=int(env.get("MINIONPROBE_TIMEOUT_SECONDS", "90")),
         )
 
     if provider == "cortensor":
         model = (
-            model_override
-            or os.environ.get("CORTENSOR_MODEL")
-            or os.environ.get("MODEL_NAME")
-            or "gpt-oss-20b"
+            model_override or env.get("CORTENSOR_MODEL") or env.get("MODEL_NAME") or "gpt-oss-20b"
         ).strip()
         base_url = (
             base_url_override
-            or os.environ.get("CORTENSOR_BASE_URL")
+            or env.get("CORTENSOR_BASE_URL")
             or "http://127.0.0.1:8080/api/v2/completions"
         ).strip()
         api_key = (
-            api_key_override
-            if api_key_override is not None
-            else os.environ.get("CORTENSOR_API_KEY", "")
+            api_key_override if api_key_override is not None else env.get("CORTENSOR_API_KEY", "")
         ).strip()
-        session_id = int(os.environ.get("CORTENSOR_SESSION_ID", "1"))
+        session_id = int(env.get("CORTENSOR_SESSION_ID", "1"))
         return ProbeProviderSettings(
             provider="cortensor",
             model=model,
             base_url=base_url,
             api_key=api_key,
             api_key_env="CORTENSOR_API_KEY",
-            timeout_seconds=int(os.environ.get("MINIONPROBE_TIMEOUT_SECONDS", "120")),
+            timeout_seconds=int(env.get("MINIONPROBE_TIMEOUT_SECONDS", "420")),
             cortensor_session_id=session_id,
         )
 
@@ -161,22 +135,18 @@ def write_openminion_runtime_config(
             "api_key": settings.api_key if settings.provider == "openai" else "",
             "api_key_env": "OPENAI_API_KEY",
             "base_url": (
-                settings.base_url
-                if settings.provider == "openai"
-                else "https://api.openai.com/v1"
+                settings.base_url if settings.provider == "openai" else "https://api.openai.com/v1"
             ),
             "timeout_seconds": settings.timeout_seconds,
             "temperature": 0.0,
-            "tool_call_strategy": "native" if settings.is_mock else "hybrid",
+            "tool_call_strategy": "native",
         },
         "ollama": {
             "model": settings.model if settings.provider == "ollama" else "llama3.1",
             "api_key": settings.api_key if settings.provider == "ollama" else "",
             "api_key_env": "OLLAMA_API_KEY",
             "base_url": (
-                settings.base_url
-                if settings.provider == "ollama"
-                else "http://127.0.0.1:11434"
+                settings.base_url if settings.provider == "ollama" else "http://127.0.0.1:11434"
             ),
             "timeout_seconds": settings.timeout_seconds,
             "temperature": 0.0,
@@ -191,7 +161,7 @@ def write_openminion_runtime_config(
                 if settings.provider == "cortensor"
                 else "http://127.0.0.1:8080/api/v2/completions"
             ),
-            "timeout_seconds": max(settings.timeout_seconds, 120),
+            "timeout_seconds": settings.timeout_seconds if settings.provider == "cortensor" else 420,
             "temperature": 0.1,
             "session_id": settings.cortensor_session_id,
             "tool_call_strategy": "hybrid",
@@ -249,5 +219,9 @@ def write_openminion_runtime_config(
         },
     }
 
-    config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    # Runtime directories are private; restrict the credential-bearing file too.
+    with os.fdopen(
+        os.open(config_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8"
+    ) as out:
+        json.dump(payload, out, indent=2)
     return config_path

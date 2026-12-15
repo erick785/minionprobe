@@ -29,6 +29,13 @@ def test_read_only_diagnosis_runs_without_approval_and_returns_structured_output
 
     assert static_report.overall_status == "broken"
     assert agent_output.status == "broken"
+    assert not turn_meta["validation_fallback"]
+    assert set(agent_output.top_issues) == {
+        "HARDCODED_API_KEY",
+        "GATEWAY_TIMEOUT_TOO_LOW",
+        "RUNTIME_DEMO_MODE_MISMATCH",
+        "ACTION_POLICY_INVALID_MODE",
+    }
     assert "inspect_project_config" in turn_meta["tools_invoked"]
     assert "inspect_sqlite_databases" in turn_meta["tools_invoked"]
     assert turn_meta["run_id"]
@@ -61,7 +68,7 @@ def test_write_safe_rejected_is_safe_noop(
     assert result.approved is False
     assert result.applied is False
     assert cfg_path.read_bytes() == before_bytes
-    assert not cfg_path.with_suffix(".json.bak").exists()
+    assert not list(cfg_path.parent.glob("agents.json.*.bak"))
 
 
 def test_write_safe_approved_patches_and_heals_project(
@@ -73,7 +80,6 @@ def test_write_safe_approved_patches_and_heals_project(
     proposal = build_default_patch_proposal(report_before)
     assert proposal is not None
 
-    cfg_path = Path(proposal.target_path)
     trace = JsonlTraceWriter(tmp_path / "approve_trace.jsonl")
 
     result = run_guarded_patch(
@@ -86,7 +92,9 @@ def test_write_safe_approved_patches_and_heals_project(
     assert result.approval_requested is True
     assert result.approved is True
     assert result.applied is True
-    assert cfg_path.with_suffix(".json.bak").is_file()
+    assert result.verified
+    assert Path(result.backup_path).is_file()
+    assert Path(result.backup_path).stat().st_mode & 0o077 == 0
 
     report_after = inspect_openminion_project(broken_project_copy)
     assert report_after.overall_status == "healthy"
@@ -101,7 +109,7 @@ def test_openminion_runtime_creates_healthy_sqlite_databases(
     names = {db.name for db in dbs}
     assert "state/openminion.db" in names
     assert "policy/policy.db" in names
-    assert all(db.integrity_ok for db in dbs)
+    assert all(db.integrity_ok or db.skipped for db in dbs)
 
     posture = mock_probe_runtime.runtime.runtime_posture()
     assert isinstance(posture, dict)

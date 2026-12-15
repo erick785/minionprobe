@@ -57,56 +57,26 @@ def _last_user_and_tool_messages(
     return last_user, tool_msgs, all_user_texts
 
 
-def _extract_path_arg(prompt: str) -> str:
-    patterns = [
-        r"(?:config_path|target_path|output_path|project_dir)\s*=\s*([^\s,\n]+)",
-        r"path\s*:\s*([^\s,\n]+)",
-        r"(/[^\s'\"`]+)",
-    ]
-    for pat in patterns:
-        match = re.search(pat, prompt)
-        if match:
-            return match.group(1).rstrip(".,;:")
-    return "."
-
-
-def _extract_json_block(prompt: str) -> str:
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(prompt):
-        if ch != "{":
+def _build_structured_diagnosis_json(messages: list[dict[str, Any]]) -> str:
+    observations = []
+    for msg in messages:
+        if msg.get("role") != "tool":
             continue
         try:
-            obj, end = decoder.raw_decode(prompt[idx:])
-            if isinstance(obj, dict):
-                return prompt[idx : idx + end]
-        except json.JSONDecodeError:
+            data = json.loads(_extract_text(msg["content"]))["outputs"]["data"]
+            observations.append(json.loads(data) if isinstance(data, str) else data)
+        except (ValueError, KeyError, TypeError):
             continue
-    return '{"action_policy": {"mode": "ask"}}'
-
-
-def _build_structured_diagnosis_json(text: str) -> str:
-    status = (
-        "broken"
-        if '"severity": "error"' in text
-        or '"config_valid": false' in text
-        or "ACTION_POLICY_INVALID_MODE" in text
-        else ("degraded" if '"severity": "warning"' in text else "healthy")
-    )
-    issues: list[str] = []
-    for m in re.finditer(r'"code"\s*:\s*"([A-Z0-9_]+)"', text):
-        code = m.group(1)
-        if code not in issues:
-            issues.append(code)
+    config = next((x for x in observations if isinstance(x, dict) and "findings" in x), None)
+    if config is None:
+        return ""
+    issues = [item["code"] for item in config["findings"]]
     return json.dumps(
         {
-            "status": status,
-            "summary": f"Diagnosed OpenMinion project via read-only tools ({len(issues)} issue code(s) detected).",
-            "top_issues": issues[:5],
-            "recommended_actions": (
-                ["Run `minionprobe patch` with operator approval to repair invalid or unsafe settings."]
-                if issues
-                else ["Project configuration and SQLite state look healthy."]
-            ),
+            "status": config["status"],
+            "summary": f"Read-only audit found {config['total_findings']} issue(s).",
+            "top_issues": issues,
+            "recommended_actions": ["Review the reported fields before patching."] if issues else [],
             "tools_used": ["inspect_project_config", "inspect_sqlite_databases"],
         }
     )
@@ -130,9 +100,14 @@ def _decide_response(
         props = set((params.get("properties") or {}).keys())
 
         if "satisfied" in props:
-            if "[structured_diagnosis]" in full_prompt_text or "AgentDiagnosisOutput" in full_prompt_text:
-                final_answer = _build_structured_diagnosis_json(full_prompt_text)
-            elif '"applied": true' in full_prompt_text.lower() or "write_repro_script" in full_prompt_text:
+            if (
+                "[structured_diagnosis]" in full_prompt_text
+                or "AgentDiagnosisOutput" in full_prompt_text
+            ):
+                final_answer = _build_structured_diagnosis_json(messages)
+            elif (
+                '"applied": true' in full_prompt_text.lower() or "write_repro_script" in full_prompt_text
+            ):
                 final_answer = "Approved write tool executed successfully."
             else:
                 final_answer = "Diagnostic tools completed and all requested checks finished."
@@ -218,8 +193,11 @@ def _decide_response(
                 f"Approved write completed successfully. Tool result: {combined_tool_text[:300]}",
             )
 
-        if "return json matching agentdiagnosisoutput" in lower_user or "[structured_diagnosis]" in lower_user:
-            return 200, None, None, _build_structured_diagnosis_json(combined_tool_text)
+        if (
+            "return json matching agentdiagnosisoutput" in lower_user
+            or "[structured_diagnosis]" in lower_user
+        ):
+            return 200, None, None, _build_structured_diagnosis_json(messages)
 
         return (
             200,
@@ -228,77 +206,35 @@ def _decide_response(
             f"Diagnostic complete based on tool observations. Summary: {combined_tool_text[:500]}",
         )
 
-    # 3. WRITE_SAFE tool invocation: apply_config_patch
-    if (
-        "apply_config_patch" in tool_names
-        and ("apply_config_patch" in lower_user or "patch config" in lower_user or "apply config patch" in lower_user)
-    ):
-        cfg_path = _extract_path_arg(last_user)
-        patch_str = _extract_json_block(last_user)
-        return (
-            200,
-            None,
-            [
-                {
-                    "id": "call_patch_1",
-                    "type": "function",
-                    "function": {
-                        "name": "apply_config_patch",
-                        "arguments": json.dumps(
-                            {
-                                "config_path": cfg_path,
-                                "patch_json": patch_str,
-                                "create_backup": True,
-                            }
-                        ),
-                    },
-                }
-            ],
-            "",
-        )
-
-    # 4. WRITE_SAFE tool invocation: write_repro_script
-    if "write_repro_script" in tool_names and (
-        "write_repro_script" in lower_user or "repro script" in lower_user
-    ):
-        out_path = _extract_path_arg(last_user)
-        return (
-            200,
-            None,
-            [
-                {
-                    "id": "call_repro_1",
-                    "type": "function",
-                    "function": {
-                        "name": "write_repro_script",
-                        "arguments": json.dumps(
-                            {
-                                "output_path": out_path,
-                                "script_title": "OpenMinion Diagnostic Repro",
-                                "script_body": (
-                                    "import openminion\n"
-                                    "print('OpenMinion version:', openminion.__version__)\n"
-                                ),
-                            }
-                        ),
-                    },
-                }
-            ],
-            "",
-        )
+    for name, field in (("apply_config_patch", "proposal_id"), ("write_repro_script", "filename")):
+        if name in tool_names:
+            match = re.search(rf"{field}=([a-zA-Z0-9_.-]+)", combined_user)
+            if match:
+                args = {field: match.group(1).rstrip(".")}
+                return (
+                    200,
+                    None,
+                    [
+                        {
+                            "id": "call_write",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args)},
+                        }
+                    ],
+                    "",
+                )
 
     # 5. READ_ONLY tool invocations
     if "inspect_project_config" in tool_names and (
         "diagnose" in lower_user or "inspect_project_config" in lower_user or "audit" in lower_user
     ):
-        proj_dir = _extract_path_arg(last_user)
         calls: list[dict[str, Any]] = [
             {
                 "id": "call_cfg_1",
                 "type": "function",
                 "function": {
                     "name": "inspect_project_config",
-                    "arguments": json.dumps({"project_dir": proj_dir}),
+                    "arguments": "{}",
                 },
             }
         ]
@@ -309,7 +245,7 @@ def _decide_response(
                     "type": "function",
                     "function": {
                         "name": "inspect_sqlite_databases",
-                        "arguments": json.dumps({"project_dir": proj_dir}),
+                        "arguments": "{}",
                     },
                 }
             )
@@ -336,11 +272,11 @@ def _decide_response(
 
     # 6. Durable session recall (multi-turn / resume=True verification)
     last_lower = last_user.lower()
-    if "what diagnostic token" in last_lower or "recall diagnostic token" in last_lower:
+    if re.search(r"(?:what (?:exact )?|recall )diagnostic token", last_lower):
         # Search entire conversation history supplied by OpenMinion session resume
         full_history = "\n".join(_extract_text(m.get("content")) for m in messages[:-1])
         match = re.search(
-            r"(?:remember diagnostic token:|stored diagnostic token)\s*([A-Za-z0-9_\-]+)",
+            r"(?:remember diagnostic token:|stored diagnostic token)\s*([A-Za-z0-9_-]+)",
             full_history,
             re.IGNORECASE,
         )
@@ -348,9 +284,13 @@ def _decide_response(
             return 200, None, None, f"Recalled diagnostic token from resumed session: {match.group(1)}"
         return 200, None, None, "No diagnostic token found in prior session history."
 
-    if "remember diagnostic token:" in last_lower:
-        match = re.search(r"remember diagnostic token:\s*([^\s]+)", last_user, re.IGNORECASE)
-        token = match.group(1) if match else "UNKNOWN"
+    match = re.search(
+        r"remember (?:this exact )?diagnostic token(?: and reply with it)?:\s*([A-Za-z0-9_-]+)",
+        last_user,
+        re.IGNORECASE,
+    )
+    if match:
+        token = match.group(1)
         return 200, None, None, f"Stored diagnostic token {token} in session context."
 
     # 6b. Answer-only closure when tools are stripped after tool execution
@@ -358,7 +298,7 @@ def _decide_response(
         "[structured_diagnosis]" in lower_user
         or "return json matching agentdiagnosisoutput" in lower_user
     ):
-        return 200, None, None, _build_structured_diagnosis_json(full_prompt_text)
+        return 200, None, None, _build_structured_diagnosis_json(messages)
 
     # 7. Edge-case / general prompt fallback
     preview = last_user.strip()[:120]
@@ -495,7 +435,9 @@ class MockOpenAIServer:
                             }
                         )
 
-                    sse_payload = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+                    sse_payload = (
+                        "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+                    )
                     encoded = sse_payload.encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")

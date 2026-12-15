@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import json
 import logging
+import os
+import re
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
-from openminion import APIRuntime
+if TYPE_CHECKING:
+    from openminion import APIRuntime
 
 from minionprobe.config import ProbeProviderSettings, write_openminion_runtime_config
 from minionprobe.mock_server import MockOpenAIServer
@@ -27,7 +29,6 @@ class JsonlTraceWriter:
         self.events: list[TraceEvent] = []
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text("", encoding="utf-8")
 
     def emit(
         self,
@@ -49,7 +50,8 @@ class JsonlTraceWriter:
         )
         self.events.append(event)
         if self.path is not None:
-            with self.path.open("a", encoding="utf-8") as fh:
+            flags = os.O_APPEND | os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(self.path, flags, 0o600), "a", encoding="utf-8") as fh:
                 fh.write(event.model_dump_json() + "\n")
         return event
 
@@ -65,22 +67,25 @@ class ApprovalRecorder:
     step_index: int | None = None
 
     def __call__(self, tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
-        approved = bool(self.decision_fn(tool_name, args, approval_id))
-        entry = {
-            "tool_name": tool_name,
-            "args": args,
-            "approval_id": approval_id,
-            "approved": approved,
-        }
+        entry = {"tool_name": tool_name, "approved": False}
         self.records.append(entry)
-        if self.trace is not None:
+        if self.trace:
             self.trace.emit(
-                "approval.decision",
+                "approval.request",
                 case_id=self.case_id,
                 step_index=self.step_index,
-                data=entry,
+                data={"tool_name": tool_name},
             )
-        return approved
+        try:
+            entry["approved"] = bool(self.decision_fn(tool_name, args, approval_id))
+        except (EOFError, KeyboardInterrupt):
+            entry["aborted"] = True
+        finally:
+            if self.trace:
+                self.trace.emit(
+                    "approval.decision", case_id=self.case_id, step_index=self.step_index, data=entry
+                )
+        return bool(entry["approved"])
 
 
 @dataclass
@@ -106,25 +111,35 @@ def _silence_noisy_sdk_loggers() -> None:
 
 
 def summarize_delta_event(delta: object) -> dict[str, Any]:
-    """Convert an OpenMinion progress/delta event into a JSON-serializable dict."""
-    if isinstance(delta, dict):
-        return {str(k): str(v)[:300] for k, v in delta.items()}
+    """Export only bounded phase identifiers, never provider text or tool arguments."""
     if hasattr(delta, "model_dump"):
-        try:
-            dumped = delta.model_dump(mode="json")  # type: ignore[attr-defined]
-            if isinstance(dumped, dict):
-                return dumped
-        except Exception:
-            pass
-    event_type = getattr(delta, "event_type", None) or getattr(delta, "type", None) or type(delta).__name__
-    payload: dict[str, Any] = {"kind": str(event_type)}
-    for attr in ("phase", "tool_name", "message", "text", "delta", "status"):
-        val = getattr(delta, attr, None)
-        if val is not None:
-            payload[attr] = str(val)[:300]
-    if len(payload) == 1:
-        payload["repr"] = repr(delta)[:300]
-    return payload
+        delta = delta.model_dump(mode="json")
+    fields = ("source_event", "detail_code", "phase", "status", "event_type")
+    data = delta if isinstance(delta, dict) else {k: getattr(delta, k, None) for k in fields}
+    return {
+        k: data[k]
+        for k in fields
+        if isinstance(data.get(k), str) and re.fullmatch(r"[\w.:-]{1,96}", data[k])
+    }
+
+
+def validate_outputs(root: Path, *paths: Path | None, sources: tuple[Path, ...] = ()) -> None:
+    """Never append to a project source, follow an output link or alias another output."""
+    seen = {p.resolve() for p in sources}
+    for path in paths:
+        if path is None:
+            continue
+        resolved = path.resolve()
+        inside = resolved.is_relative_to(root.resolve())
+        if (
+            path.is_symlink()
+            or resolved in seen
+            or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1 or inside))
+            or (inside and ".openminion" in resolved.relative_to(root.resolve()).parts)
+            or resolved == root.resolve() / "agents.json"
+        ):
+            raise ValueError(f"Unsafe output path (use a fresh path outside the target): {path}")
+        seen.add(resolved)
 
 
 @contextmanager
@@ -137,6 +152,8 @@ def open_probe_runtime(
     quiet_logs: bool = True,
 ) -> Iterator[ManagedProbeRuntime]:
     """Context manager that boots an isolated OpenMinion 0.1 APIRuntime and closes it cleanly."""
+    from openminion import APIRuntime
+
     if quiet_logs:
         _silence_noisy_sdk_loggers()
 

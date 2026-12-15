@@ -9,7 +9,7 @@ description = "Local-first diagnostic, regression-testing, and human-approved pa
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "openminion>=0.1.27,<0.2.0",
+    "openminion==0.1.27",
     "pydantic>=2.0.0",
     "pyyaml>=6.0.0",
     "rich>=13.0.0",
@@ -31,3 +31,8 @@ packages = ["src/minionprobe"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-v"
+
+[tool.hatch.build.targets.wheel.force-include]
+"suites" = "minionprobe/suites"
+"examples/broken_agent_project/.openminion/agents.json" = "minionprobe/examples/broken_agent_project/.openminion/agents.json"
+"examples/broken_agent_project/.openminion/state/sessions.db" = "minionprobe/examples/broken_agent_project/.openminion/state/sessions.db"

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictBool
 
 
 def utc_now_iso() -> str:
@@ -31,6 +31,7 @@ class DatabaseHealth(BaseModel):
     name: str
     path: str
     size_bytes: int
+    skipped: bool = False
     integrity_ok: bool
     integrity_detail: str = "ok"
     journal_mode: str = ""
@@ -42,6 +43,9 @@ class TraceSummary(BaseModel):
     """Summary of JSONL trace or log files discovered in a target project."""
 
     files_found: int = 0
+    files_checked: int = 0
+    files_skipped: int = 0
+    read_errors: int = 0
     total_events: int = 0
     malformed_lines: int = 0
     error_events: int = 0
@@ -64,6 +68,7 @@ class ProjectDiagnosticReport(BaseModel):
     target_root: str
     generated_at: str = Field(default_factory=utc_now_iso)
     config_path: str | None = None
+    config_sha256: str | None = None
     config_valid: bool = False
     active_provider: str = ""
     action_policy_mode: str = ""
@@ -85,7 +90,11 @@ class AgentDiagnosisOutput(BaseModel):
     tools_used: list[str] = Field(default_factory=list)
 
 
-class RegressionExpectation(BaseModel):
+class SuiteInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class RegressionExpectation(SuiteInput):
     """Assertions checked against an OpenMinion turn result."""
 
     contains: list[str] = Field(default_factory=list)
@@ -99,17 +108,18 @@ class RegressionExpectation(BaseModel):
     require_write_occurred: bool | None = None
 
 
-class RegressionStep(BaseModel):
+class RegressionStep(SuiteInput):
     """Single prompt turn inside a regression scenario."""
 
-    prompt: str
+    prompt: str = Field(min_length=1)
     resume: bool = False
     timeout_seconds: float | None = None
-    approve_writes: bool | None = None
+    approve_writes: StrictBool = False
+    scratch_file: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]+\.py$")
     expect: RegressionExpectation = Field(default_factory=RegressionExpectation)
 
 
-class RegressionCase(BaseModel):
+class RegressionCase(SuiteInput):
     """Named scenario executed against an OpenMinion Agent runtime."""
 
     id: str
@@ -125,16 +135,16 @@ class RegressionCase(BaseModel):
     description: str = ""
     session_id: str | None = None
     use_structured_output: bool = False
-    steps: list[RegressionStep]
+    steps: list[RegressionStep] = Field(min_length=1)
 
 
-class RegressionSuite(BaseModel):
+class RegressionSuite(SuiteInput):
     """YAML-defined OpenMinion regression test suite."""
 
     name: str
     description: str = ""
     target_project: str | None = None
-    cases: list[RegressionCase]
+    cases: list[RegressionCase] = Field(min_length=1)
 
 
 class RegressionStepResult(BaseModel):
@@ -188,12 +198,13 @@ class PatchProposal(BaseModel):
     """A proposed WRITE_SAFE change requiring human approval before execution."""
 
     proposal_id: str
-    kind: Literal["config_patch", "repro_script"]
+    _used: bool = PrivateAttr(default=False)
+    original_sha256: str
+    target_root: str
     target_path: str
     summary: str
     patch_updates: dict[str, Any] = Field(default_factory=dict)
-    script_content: str = ""
-    rationale: str = ""
+    key_envs: list[str] = Field(default_factory=list)
 
 
 class PatchExecutionResult(BaseModel):
@@ -205,7 +216,12 @@ class PatchExecutionResult(BaseModel):
     approval_requested: bool
     approved: bool
     applied: bool
-    reply_text: str = ""
+    before_hash: str
+    after_hash: str
+    backup_path: str | None = None
+    recheck: str | None = None
+    verified: bool = False
+    changes: list[str] = Field(default_factory=list)
     run_id: str | None = None
     session_id: str | None = None
     note: str = ""

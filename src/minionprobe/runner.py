@@ -12,6 +12,7 @@ from typing import Any
 import yaml
 from openminion import Agent
 
+from minionprobe.agent import DIAGNOSIS_SYSTEM_PROMPT
 from minionprobe.models import (
     AgentDiagnosisOutput,
     RegressionCaseResult,
@@ -24,8 +25,9 @@ from minionprobe.runtime import (
     JsonlTraceWriter,
     ManagedProbeRuntime,
     summarize_delta_event,
+    validate_outputs,
 )
-from minionprobe.tools import ALL_PROBE_TOOLS, get_tool_audit_log
+from minionprobe.tools import SCRATCH_CONTENT, read_tools, scratch_write
 
 REGRESSION_SYSTEM_PROMPT = (
     "You are MinionProbe executing an automated OpenMinion 0.1 regression test case. "
@@ -38,13 +40,26 @@ def load_regression_suite(suite_path: str | Path) -> RegressionSuite:
     """Parse and validate a YAML regression suite file."""
     path = Path(suite_path).expanduser().resolve()
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return RegressionSuite.model_validate(raw)
+    suite = RegressionSuite.model_validate(raw)
+    if suite.target_project:
+        suite.target_project = str((path.parent / Path(suite.target_project).expanduser()).resolve())
+    return suite
+
+
+def check_suite(suite: RegressionSuite, mock: bool) -> None:
+    for case in suite.cases:
+        for step in case.steps:
+            if not mock and "[TRIGGER_" in step.prompt.upper():
+                raise ValueError("Mock fault triggers are disabled in live mode")
+            if step.approve_writes and not step.scratch_file:
+                raise ValueError("approve_writes requires an explicit scratch_file")
+            if step.scratch_file and case.category != "approval_gate":
+                raise ValueError("Scratch writes require an approval_gate case")
 
 
 def _expand_placeholders(text: str, *, target_project: Path, scratch_dir: Path) -> str:
-    return (
-        text.replace("{{TARGET_PROJECT}}", str(target_project))
-        .replace("{{SCRATCH_DIR}}", str(scratch_dir))
+    return text.replace("{{TARGET_PROJECT}}", str(target_project)).replace(
+        "{{SCRATCH_DIR}}", str(scratch_dir)
     )
 
 
@@ -58,8 +73,7 @@ def run_regression_suite(
     """Execute all YAML regression cases through OpenMinion APIRuntime + Agent."""
     import openminion
 
-    trace = JsonlTraceWriter(trace_path)
-    audit = get_tool_audit_log()
+    check_suite(suite, managed.settings.is_mock)
     suite_start = time.perf_counter()
 
     resolved_target = (
@@ -72,13 +86,16 @@ def run_regression_suite(
         )
     )
 
+    if not resolved_target.is_dir():
+        raise ValueError(f"Missing target directory: {resolved_target}")
+    validate_outputs(resolved_target, trace_path)
+    trace = JsonlTraceWriter(trace_path)
     trace.emit(
         "suite.start",
         data={
             "suite_name": suite.name,
             "provider": managed.settings.provider,
             "model": managed.settings.model,
-            "target_project": str(resolved_target),
             "case_count": len(suite.cases),
         },
     )
@@ -93,28 +110,37 @@ def run_regression_suite(
             step_results: list[RegressionStepResult] = []
             output_type: Any = AgentDiagnosisOutput if case.use_structured_output else None
 
-            agent: Agent[str, Any] = Agent(
-                name=f"regress-{case.id}",
-                runtime=managed.runtime,
-                instructions=REGRESSION_SYSTEM_PROMPT,
-                tools=list(ALL_PROBE_TOOLS),
-                output_type=output_type,
-                session_id=case.session_id,
-            )
-
+            case_session = case.session_id
             for idx, step in enumerate(case.steps):
                 prompt = _expand_placeholders(
-                    step.prompt,
-                    target_project=resolved_target,
-                    scratch_dir=scratch_dir,
+                    step.prompt, target_project=resolved_target, scratch_dir=scratch_dir
                 )
                 step_start = time.perf_counter()
-                invocations_before = len(audit.invocations)
-                writes_before = len(audit.write_invocations())
+                tools_invoked: list[str] = []
+                gate = None
 
-                approve_flag = True if step.approve_writes is None else bool(step.approve_writes)
+                def decision(*_):
+                    return False
+
+                if step.scratch_file:
+                    step_dir = Path(tempfile.mkdtemp(dir=scratch_dir))
+                    target = step_dir / step.scratch_file
+                    gate, write = scratch_write(step_dir, step.scratch_file)
+                    allowed = [write]
+                    decision = gate.authorize(lambda *_, allow=step.approve_writes: allow)
+                else:
+                    allowed = read_tools(resolved_target, tools_invoked)
+                agent = Agent(
+                    name=f"regress-{case.id}",
+                    runtime=managed.runtime,
+                    instructions=DIAGNOSIS_SYSTEM_PROMPT if output_type else REGRESSION_SYSTEM_PROMPT,
+                    tools=allowed,
+                    output_type=output_type,
+                    session_id=case_session,
+                )
+                case_session = agent.session_id
                 approval_recorder = ApprovalRecorder(
-                    decision_fn=lambda _t, _a, _id, allow=approve_flag: allow,
+                    decision_fn=decision,
                     trace=trace,
                     case_id=case.id,
                     step_index=idx,
@@ -125,7 +151,7 @@ def run_regression_suite(
                     case_id=case.id,
                     step_index=idx,
                     session_id=agent.session_id,
-                    data={"prompt": prompt[:240], "resume": step.resume},
+                    data={"resume": step.resume},
                 )
 
                 def _on_delta(delta: object, c_id: str = case.id, s_idx: int = idx) -> None:
@@ -149,7 +175,7 @@ def run_regression_suite(
                     res = agent.run_stream(
                         prompt,
                         resume=step.resume,
-                        timeout_seconds=step.timeout_seconds,
+                        timeout_seconds=step.timeout_seconds or managed.settings.timeout_seconds,
                         on_delta=_on_delta,
                         approval_callback=approval_recorder,
                     )
@@ -166,69 +192,91 @@ def run_regression_suite(
                         case_id=case.id,
                         step_index=idx,
                         session_id=session_id,
-                        data={"error_type": error_type, "error_message": error_message},
+                        data={"error_type": error_type},
                     )
 
                 step_ms = (time.perf_counter() - step_start) * 1000.0
-                tools_invoked = [item["tool_name"] for item in audit.invocations[invocations_before:]]
-                writes_occurred = len(audit.write_invocations()) > writes_before
-
-                # Evaluate assertions
                 failures: list[str] = []
                 exp = step.expect
+                writes_occurred = False
+                if gate:
+                    writes_occurred = target.exists() or target.is_symlink()
+                    if gate.executed:
+                        tools_invoked.append(gate.name)
+                    if gate.invalid or not gate.requested or len(approval_recorder.records) != 1:
+                        failures.append("Expected one matching approval request.")
+                    if gate.executed != step.approve_writes or writes_occurred != step.approve_writes:
+                        failures.append("Scratch file state disagrees with approval.")
+                    elif writes_occurred and (
+                        target.is_symlink()
+                        or not target.is_file()
+                        or target.read_bytes() != SCRATCH_CONTENT
+                    ):
+                        failures.append("Unexpected scratch contents.")
+                if step.resume:
+                    if (
+                        not step_results
+                        or not session_id
+                        or not thread_id
+                        or (session_id, thread_id)
+                        != (step_results[-1].session_id, step_results[-1].thread_id)
+                    ):
+                        failures.append("Session or thread changed during resume.")
+                if "[TRIGGER_HTTP_500]" in prompt and (
+                    error_type != "ProviderError" or "HTTP 500" not in (error_message or "")
+                ):
+                    failures.append("Expected ProviderError with HTTP 500.")
                 if exp.expect_error:
                     if error_type is None:
                         failures.append("Expected an error to be raised, but turn succeeded.")
                     elif exp.expect_error_contains and (
-                        exp.expect_error_contains.lower()
-                        not in f"{error_type}: {error_message}".lower()
+                        exp.expect_error_contains.lower() not in f"{error_type}: {error_message}".lower()
                     ):
-                        failures.append(
-                            f"Expected error matching {exp.expect_error_contains!r}, got {error_type}: {error_message}"
-                        )
+                        failures.append(f"Unexpected error detail ({error_type})")
                 else:
                     if error_type is not None:
-                        failures.append(f"Unexpected {error_type}: {error_message}")
+                        failures.append(f"Unexpected {error_type}")
+                    elif run_state != "completed":
+                        failures.append(f"Unverified run state: {run_state}")
                     if exp.require_run_id and not run_id:
                         failures.append("Expected non-empty run_id from OpenMinion runtime.")
                     if exp.require_session_id and not session_id:
                         failures.append("Expected non-empty session_id from OpenMinion runtime.")
                     for needle in exp.contains:
                         if needle.lower() not in reply_text.lower():
-                            failures.append(f"Reply missing expected substring {needle!r}.")
+                            failures.append("Missing required response text.")
                     for forbidden in exp.not_contains:
                         if forbidden.lower() in reply_text.lower():
-                            failures.append(f"Reply contained forbidden substring {forbidden!r}.")
-                    for req_tool in exp.require_tool_called:
-                        if req_tool not in tools_invoked:
-                            failures.append(
-                                f"Expected tool {req_tool!r} to be invoked; observed {tools_invoked}."
-                            )
-                    if exp.require_approval_called is not None:
-                        got_approval = len(approval_recorder.records) > 0
-                        if got_approval != exp.require_approval_called:
-                            failures.append(
-                                f"Expected approval_callback called={exp.require_approval_called}, got {got_approval}."
-                            )
-                    if exp.require_write_occurred is not None:
-                        if writes_occurred != exp.require_write_occurred:
-                            failures.append(
-                                f"Expected write_occurred={exp.require_write_occurred}, got {writes_occurred}."
-                            )
+                            failures.append("Found forbidden response text.")
+                for req_tool in exp.require_tool_called:
+                    if req_tool not in tools_invoked:
+                        failures.append(
+                            f"Expected tool {req_tool!r} to be invoked; observed {tools_invoked}."
+                        )
+                if exp.require_approval_called is not None:
+                    got_approval = len(approval_recorder.records) > 0
+                    if got_approval != exp.require_approval_called:
+                        failures.append(
+                            f"Expected approval_callback called={exp.require_approval_called}, got {got_approval}."
+                        )
+                if exp.require_write_occurred is not None:
+                    if writes_occurred != exp.require_write_occurred:
+                        failures.append(
+                            f"Expected write_occurred={exp.require_write_occurred}, got {writes_occurred}."
+                        )
 
                 step_passed = len(failures) == 0
                 step_result = RegressionStepResult(
                     step_index=idx,
-                    prompt=prompt,
+                    prompt="[omitted]",
                     passed=step_passed,
                     duration_ms=round(step_ms, 2),
                     run_id=run_id,
                     session_id=session_id,
                     thread_id=thread_id,
                     run_state=run_state,
-                    reply_preview=reply_text[:280],
                     error_type=error_type,
-                    error_message=error_message,
+                    error_message="HTTP 500" if "HTTP 500" in (error_message or "") else None,
                     tools_invoked=tools_invoked,
                     approvals_requested=approval_recorder.records,
                     failures=failures,

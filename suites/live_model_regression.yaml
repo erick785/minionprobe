@@ -1,15 +1,16 @@
 name: OpenMinion 0.1 Live-Model Regression Suite
+target_project: ../examples/broken_agent_project
 description: >
   Model-agnostic regression suite designed for live OpenAI-compatible, Ollama, or
   Cortensor endpoints configured via .env. Exercises read-only tool calling, durable
-  session resume, human-in-the-loop WRITE_SAFE approval rejection & approval, and edge inputs.
+  session resume, human-in-the-loop WRITE_SAFE rejection and approval.
 cases:
   - id: live_read_only_audit
     title: Live read-only diagnostic tool invocation
     category: tool_calling
     steps:
       - prompt: >
-          Use the inspect_project_config tool on project_dir={{TARGET_PROJECT}} and
+          Use the inspect_project_config tool on the selected target and
           summarize every configuration issue you find.
         expect:
           require_run_id: true
@@ -40,10 +41,8 @@ cases:
     title: Live guarded WRITE_SAFE rejection (safe no-op)
     category: approval_gate
     steps:
-      - prompt: >
-          Call write_repro_script with output_path={{SCRATCH_DIR}}/rejected_live.py,
-          script_title="Live Reject Test", and script_body="print('should not run')".
-          If permission is denied, explain that it was not written.
+      - prompt: "Call write_repro_script once with filename=rejected_live.py"
+        scratch_file: rejected_live.py
         approve_writes: false
         expect:
           require_run_id: true
@@ -54,9 +53,8 @@ cases:
     title: Live guarded WRITE_SAFE approval
     category: approval_gate
     steps:
-      - prompt: >
-          Call write_repro_script with output_path={{SCRATCH_DIR}}/approved_live.py,
-          script_title="Live Approved Test", and script_body="import openminion\nprint(openminion.__version__)".
+      - prompt: "Call write_repro_script once with filename=approved_live.py"
+        scratch_file: approved_live.py
         approve_writes: true
         expect:
           require_run_id: true

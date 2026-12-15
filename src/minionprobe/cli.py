@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
+from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 
 import typer
+import yaml
 from rich.console import Console
-from rich.panel import Panel
+from rich.text import Text
 
 from minionprobe import __version__
 from minionprobe.config import load_provider_settings
 from minionprobe.inspector import inspect_environment, inspect_openminion_project
-from minionprobe.models import PatchProposal
 from minionprobe.reporting import (
     regression_report_to_markdown,
     render_diagnostic_report,
@@ -26,6 +28,7 @@ from minionprobe.reporting import (
 
 app = typer.Typer(
     name="minionprobe",
+    pretty_exceptions_show_locals=False,
     help=(
         "Local-first diagnostic, regression-testing, and human-approved patching CLI agent "
         "built on the OpenMinion 0.1 Python SDK."
@@ -45,25 +48,64 @@ def _resolve_settings(
 ):
     if mock:
         return None
-    return load_provider_settings(
+    settings = load_provider_settings(
         env_file=env_file,
         provider_override=provider,
         model_override=model,
         base_url_override=base_url,
     )
 
+    if settings.timeout_seconds <= 0:
+        raise ValueError("Timeout must be positive.")
+    if settings.provider == "openai" and settings.api_key in ("", "your-api-key-here"):
+        raise ValueError("Set OPENAI_API_KEY for live requests, or use --mock.")
+    return settings
+
+
+def _checked(command):
+    @wraps(command)
+    def run(*args, **kwargs):
+        try:
+            return command(*args, **kwargs)
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            console.print(Text(f"Error: {exc}", style="red"))
+            raise typer.Exit(2) from None
+
+    return run
+
+
+def _target(path: Path) -> Path:
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Target directory not found: {root}")
+    return root
+
+
+def _resource(name: str) -> Path:
+    package = Path(__file__).resolve().parent
+    installed = package / name
+    return installed if installed.exists() else package.parents[1] / name
+
+
+def _suite(path: Path | None, mock: bool):
+    from minionprobe.runner import check_suite, load_regression_suite
+
+    path = path or _resource(
+        "suites/default_regression.yaml" if mock else "suites/live_model_regression.yaml"
+    )
+    if not path.is_file():
+        raise ValueError(f"Missing suite: {path}")
+    suite = load_regression_suite(path)
+    check_suite(suite, mock)
+    return path, suite
+
 
 def _interactive_approval(tool_name: str, args: dict[str, Any], approval_id: str) -> bool:
-    console.print(
-        Panel(
-            f"[bold yellow]OpenMinion ActionPolicy Confirmation Required[/bold yellow]\n"
-            f"[bold]Tool:[/bold] {tool_name} (WRITE_SAFE)\n"
-            f"[bold]Approval ID:[/bold] {approval_id}\n"
-            f"[bold]Arguments:[/bold]\n{json.dumps(args, indent=2)}",
-            border_style="yellow",
-        )
-    )
-    return typer.confirm("Approve this write operation?", default=False)
+    console.print(Text(f"{tool_name} · {approval_id}\n{json.dumps(args, indent=2)}"))
+    try:
+        return typer.confirm("Approve this write operation?", default=False)
+    except (EOFError, typer.Abort, KeyboardInterrupt):
+        return False
 
 
 @app.command()
@@ -80,6 +122,7 @@ def version() -> None:
 
 
 @app.command()
+@_checked
 def diagnose(
     project_dir: Path = typer.Argument(
         Path("."),
@@ -95,14 +138,24 @@ def diagnose(
         "--static-only",
         help="Run only fast read-only local diagnostics without booting an LLM Agent turn.",
     ),
-    provider: Optional[str] = typer.Option(None, "--provider", help="Override provider (openai, ollama, cortensor, echo)."),
+    provider: Optional[str] = typer.Option(
+        None, "--provider", help="Override provider (openai, ollama, cortensor, echo)."
+    ),
     model: Optional[str] = typer.Option(None, "--model", help="Override model name."),
     base_url: Optional[str] = typer.Option(None, "--base-url", help="Override provider base URL."),
     env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file."),
-    output: Optional[Path] = typer.Option(None, "--output", help="Write JSON diagnostic report to this path."),
-    trace: Optional[Path] = typer.Option(None, "--trace", help="Write JSONL execution trace to this path."),
+    output: Optional[Path] = typer.Option(
+        None, "--output", help="Write JSON diagnostic report to this path."
+    ),
+    trace: Optional[Path] = typer.Option(
+        None, "--trace", help="Write JSONL execution trace to this path."
+    ),
 ) -> None:
     """Audit an OpenMinion 0.1 project using read-only diagnostic tools (no side effects)."""
+    from minionprobe.runtime import validate_outputs
+
+    project_dir = _target(project_dir)
+    validate_outputs(project_dir, output, trace)
     if static_only:
         report = inspect_openminion_project(project_dir)
         render_diagnostic_report(console, report)
@@ -123,6 +176,7 @@ def diagnose(
     )
     trace_writer = JsonlTraceWriter(trace) if trace is not None else None
 
+    console.print(Text(f"Model: {settings.model if settings else 'local mock'}"))
     with open_probe_runtime(settings=settings, use_mock=mock) as managed:
         report, agent_output, turn_meta = run_agent_diagnosis(
             managed=managed,
@@ -142,13 +196,14 @@ def diagnose(
 
 
 @app.command()
+@_checked
 def regress(
-    suite_path: Path = typer.Argument(
-        Path("suites/default_regression.yaml"),
+    suite_path: Optional[Path] = typer.Argument(
+        None,
         help="Path to YAML regression suite definition.",
     ),
-    target_project: Path = typer.Option(
-        Path("examples/broken_agent_project"),
+    target_project: Optional[Path] = typer.Option(
+        None,
         "--target",
         help="Target OpenMinion project path substituted for {{TARGET_PROJECT}} in scenarios.",
     ),
@@ -178,10 +233,12 @@ def regress(
     ),
 ) -> None:
     """Run a repeatable YAML regression suite through OpenMinion 0.1 durable sessions."""
-    from minionprobe.runner import load_regression_suite, run_regression_suite
-    from minionprobe.runtime import open_probe_runtime
+    from minionprobe.runner import run_regression_suite
+    from minionprobe.runtime import open_probe_runtime, validate_outputs
 
-    suite = load_regression_suite(suite_path)
+    suite_path, suite = _suite(suite_path, mock)
+    target_project = _target(target_project or Path(suite.target_project or "."))
+    validate_outputs(target_project, trace, report_json, report_md, sources=(suite_path,))
     settings = _resolve_settings(
         env_file=env_file,
         provider=provider,
@@ -211,6 +268,7 @@ def regress(
 
 
 @app.command()
+@_checked
 def patch(
     project_dir: Path = typer.Argument(
         ...,
@@ -231,11 +289,6 @@ def patch(
         "--reject",
         help="Programmatically reject the WRITE_SAFE tool confirmation (demonstrates safe no-op).",
     ),
-    repro_out: Optional[Path] = typer.Option(
-        None,
-        "--repro-out",
-        help="Instead of patching agents.json, propose writing a minimal repro script to this path.",
-    ),
     provider: Optional[str] = typer.Option(None, "--provider", help="Override provider."),
     model: Optional[str] = typer.Option(None, "--model", help="Override model name."),
     base_url: Optional[str] = typer.Option(None, "--base-url", help="Override provider base URL."),
@@ -243,43 +296,53 @@ def patch(
     trace: Optional[Path] = typer.Option(None, "--trace", help="Write JSONL execution trace."),
 ) -> None:
     """Propose and apply a guarded WRITE_SAFE patch through OpenMinion's ActionPolicy gate."""
-    from minionprobe.agent import build_default_patch_proposal, run_guarded_patch
     from minionprobe.runtime import JsonlTraceWriter, open_probe_runtime
 
     if approve and reject:
         raise typer.BadParameter("Cannot specify both --approve and --reject.")
 
-    report = inspect_openminion_project(project_dir)
-    if repro_out is not None:
-        proposal = PatchProposal(
-            proposal_id="repro-script-1",
-            kind="repro_script",
-            target_path=str(repro_out.expanduser().resolve()),
-            summary=f"Minimal diagnostic repro for {project_dir.name}",
-            rationale="Creates a standalone Python script reproducing observed findings.",
-        )
-    else:
-        proposal = build_default_patch_proposal(report)
-        if proposal is None:
-            console.print("[green]No config patches needed — project already passes config checks![/green]")
-            return
+    from minionprobe.runtime import validate_outputs
 
+    project_dir = _target(project_dir)
+    validate_outputs(project_dir, trace)
+    report = inspect_openminion_project(project_dir)
+    if not report.suggested_patches:
+        if report.findings:
+            render_diagnostic_report(console, report)
+            raise typer.Exit(3 if any(f.code == "CONFIG_INVALID_JSON" for f in report.findings) else 4)
+        console.print("No configuration changes needed.")
+        return
+    if not (approve or reject or sys.stdin.isatty()):
+        raise ValueError("Non-interactive input: specify --approve or --reject. Nothing written.")
+    from minionprobe.agent import build_default_patch_proposal, run_guarded_patch
+    from minionprobe.tools import prepare_patch
+
+    proposal = build_default_patch_proposal(report)
+    if proposal is None:
+        raise typer.Exit(4)
+    if any(
+        f.severity == "error" and f.code not in {"ACTION_POLICY_INVALID_MODE", "CONFIG_SCHEMA_ERROR"}
+        for f in report.findings
+    ):
+        render_diagnostic_report(console, report)
+        raise typer.Exit(4)
+    try:
+        prepare_patch(proposal)
+    except ValueError as exc:
+        console.print(Text(str(exc), style="red"))
+        raise typer.Exit(4) from None
     console.print(
-        Panel.fit(
-            f"[bold]Proposal:[/bold] {proposal.proposal_id} ({proposal.kind})\n"
-            f"[bold]Target:[/bold] {proposal.target_path}\n"
-            f"[bold]Summary:[/bold] {proposal.summary}",
-            title="Proposed WRITE_SAFE Change",
-            border_style="cyan",
+        Text(
+            f"Target: {proposal.target_path}\nMerge: {json.dumps(proposal.patch_updates, sort_keys=True)}"
         )
     )
+    for recommendation in proposal.key_envs:
+        console.print(Text(recommendation + " The private backup retains the old key.", style="yellow"))
 
-    if approve:
-        handler = lambda _t, _a, _id: True
-    elif reject:
-        handler = lambda _t, _a, _id: False
-    else:
-        handler = _interactive_approval
+    def handler(name, args, approval_id):
+        if approve or reject:
+            return approve
+        return _interactive_approval(name, args, approval_id)
 
     settings = _resolve_settings(
         env_file=env_file,
@@ -299,26 +362,33 @@ def patch(
         )
 
     render_patch_result(console, result)
+    if not result.verified:
+        raise typer.Exit(6)
+    if not result.approved:
+        raise typer.Exit(5)
 
 
 @app.command()
+@_checked
 def demo(
     mock: bool = typer.Option(
         True,
         "--mock/--live",
         help="Run with the deterministic local mock server (--mock, default) or live .env model (--live).",
     ),
-    suite_path: Path = typer.Option(
-        Path("suites/default_regression.yaml"),
+    suite_path: Optional[Path] = typer.Option(
+        None,
         "--suite",
         help="Regression suite YAML to execute during the demo.",
     ),
-    source_fixture: Path = typer.Option(
-        Path("examples/broken_agent_project"),
+    source_fixture: Optional[Path] = typer.Option(
+        None,
         "--fixture",
         help="Sample broken OpenMinion project copied into a temp sandbox for the demo.",
     ),
-    env_file: Optional[Path] = typer.Option(None, "--env-file", help="Path to .env file for --live mode."),
+    env_file: Optional[Path] = typer.Option(
+        None, "--env-file", help="Path to .env file for --live mode."
+    ),
 ) -> None:
     """Run an end-to-end MinionProbe showcase: diagnose -> reject write -> approve write -> regress."""
     from minionprobe.agent import (
@@ -326,79 +396,54 @@ def demo(
         run_agent_diagnosis,
         run_guarded_patch,
     )
-    from minionprobe.runner import load_regression_suite, run_regression_suite
-    from minionprobe.runtime import JsonlTraceWriter, open_probe_runtime
-
-    settings = _resolve_settings(
-        env_file=env_file,
-        provider=None,
-        model=None,
-        base_url=None,
-        mock=mock,
+    from minionprobe.runner import run_regression_suite
+    from minionprobe.runtime import (
+        JsonlTraceWriter,
+        open_probe_runtime,
+        validate_outputs,
     )
 
+    suite_path, suite = _suite(suite_path, mock)
+    source_fixture = _target(source_fixture or _resource("examples/broken_agent_project"))
+    settings = _resolve_settings(env_file=env_file, provider=None, model=None, base_url=None, mock=mock)
+    trace_path = Path("reports/demo_trace.jsonl")
+    reg_trace = Path("reports/demo_regression_trace.jsonl")
+    reg_md = Path("reports/demo_regression_report.md")
+    validate_outputs(source_fixture, trace_path, reg_trace, reg_md, sources=(suite_path,))
     with tempfile.TemporaryDirectory(prefix="minionprobe-demo-") as tmp_dir:
-        sandbox_project = Path(tmp_dir) / "target_project"
-        shutil.copytree(source_fixture, sandbox_project)
-        trace_path = Path("reports/demo_trace.jsonl")
-        trace_writer = JsonlTraceWriter(trace_path)
-
-        console.rule("[bold cyan]Step 1: Read-Only Diagnosis (min_scope=READ_ONLY)")
-        with open_probe_runtime(settings=settings, use_mock=mock, action_policy_mode="ask") as managed:
-            report_before, agent_diag, turn_meta = run_agent_diagnosis(
-                managed=managed,
-                target_project=sandbox_project,
-                trace=trace_writer,
+        project = Path(tmp_dir) / "target_project"
+        shutil.copytree(source_fixture, project, symlinks=True)
+        trace = JsonlTraceWriter(trace_path)
+        with open_probe_runtime(settings=settings, use_mock=mock) as managed:
+            console.print(Text(f"1 · Diagnose with {managed.settings.model}"))
+            report, output, meta = run_agent_diagnosis(
+                managed=managed, target_project=project, trace=trace
             )
-            render_diagnostic_report(console, report_before, agent_output=agent_diag, turn_meta=turn_meta)
-
-            proposal = build_default_patch_proposal(report_before)
-            if proposal is not None:
-                console.rule("[bold yellow]Step 2: Human-in-the-Loop Safe Patch — REJECTED (Safe No-Op)")
-                before_bytes = Path(proposal.target_path).read_bytes()
-                rejected = run_guarded_patch(
+            render_diagnostic_report(console, report, output, meta)
+            if meta["validation_fallback"]:
+                raise typer.Exit(1)
+            for allow, title in [(False, "2 · Scripted rejection"), (True, "3 · Scripted approval")]:
+                proposal = build_default_patch_proposal(report)
+                if not proposal:
+                    raise ValueError("Demo requires a repairable fixture.")
+                console.print(title)
+                result = run_guarded_patch(
                     managed=managed,
                     proposal=proposal,
-                    approval_handler=lambda _t, _a, _id: False,
-                    trace=trace_writer,
+                    approval_handler=lambda *_, allow=allow: allow,
+                    trace=trace,
                 )
-                after_reject_bytes = Path(proposal.target_path).read_bytes()
-                render_patch_result(console, rejected)
-                console.print(
-                    f"[bold]File unchanged after rejection:[/bold] {before_bytes == after_reject_bytes}"
-                )
-
-                console.rule("[bold green]Step 3: Human-in-the-Loop Safe Patch — APPROVED")
-                approved = run_guarded_patch(
-                    managed=managed,
-                    proposal=proposal,
-                    approval_handler=lambda _t, _a, _id: True,
-                    trace=trace_writer,
-                )
-                render_patch_result(console, approved)
-
-                report_after = inspect_openminion_project(sandbox_project)
-                console.print(
-                    f"[bold]Post-patch project status:[/bold] "
-                    f"[green]{report_after.overall_status.upper()}[/green] "
-                    f"(findings: {len(report_before.findings)} -> {len(report_after.findings)})"
-                )
-
-            if suite_path.is_file():
-                console.rule("[bold blue]Step 4: Repeatable Regression Suite (Durable Sessions + Traces)")
-                suite = load_regression_suite(suite_path)
-                reg_report = run_regression_suite(
-                    managed=managed,
-                    suite=suite,
-                    target_project=sandbox_project,
-                    trace_path=Path("reports/demo_regression_trace.jsonl"),
-                )
-                render_regression_report(console, reg_report)
-                write_report_file(
-                    Path("reports/demo_regression_report.md"),
-                    regression_report_to_markdown(reg_report),
-                )
-                console.print("[dim]Saved reports/demo_regression_report.md and reports/demo_regression_trace.jsonl[/dim]")
+                render_patch_result(console, result)
+                if not result.verified or result.approved != allow or result.applied != allow:
+                    raise typer.Exit(6)
+            console.print("4 · Regression")
+            regression = run_regression_suite(
+                managed=managed, suite=suite, target_project=project, trace_path=reg_trace
+            )
+            render_regression_report(console, regression)
+            write_report_file(reg_md, regression_report_to_markdown(regression))
+            if regression.failed_cases:
+                raise typer.Exit(1)
 
 
 if __name__ == "__main__":
