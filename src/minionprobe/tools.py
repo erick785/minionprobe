@@ -35,6 +35,7 @@ def read_tools(root: Path, invoked: list[str]) -> list[Callable]:
         return json.dumps(
             {
                 "status": report.overall_status,
+                "top_issues": [f.code for f in report.findings],
                 "provider": report.active_provider,
                 "findings": [
                     {"code": f.code, "severity": f.severity, "field": f.field_path}

@@ -3,6 +3,9 @@
 Before recording, install from the [quickstart](../README.md). Copy `.env.example` to `.env` if needed and edit it off camera. Choose an endpoint with native tool calls. Rehearse first. Timing depends on model latency. Never show keys, a real project or an unreviewed trace.
 
 ```bash
+# For a DeepSeek key in .env (OPENAI_API_KEY)
+export MINIONPROBE_PROVIDER=openai OPENAI_BASE_URL=https://api.deepseek.com/v1
+export MODEL_NAME=deepseek-flash MINIONPROBE_TIMEOUT_SECONDS=150
 work=$(mktemp -d)
 cp -R examples/broken_agent_project "$work/project"
 mp=.venv/bin/minionprobe

@@ -51,6 +51,8 @@ def render_diagnostic_report(
             f"{t.malformed_lines} malformed lines"
         )
     if agent_output and turn_meta:
+        if turn_meta.get("synthesis_retry"):
+            console.print(Text("Read-only synthesis retried with checked evidence.", style="yellow"))
         if turn_meta.get("validation_fallback"):
             console.print(Text("Static Fallback · " + agent_output.summary, style="yellow"))
         else:

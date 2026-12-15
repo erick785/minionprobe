@@ -14,7 +14,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v
 ```
 
-The local HTTP mock exercises the 0.1.27 SDK and passed 7/7 scenarios. The live suite has four cases, including a two-turn SQLite session and both decisions on a temporary file. For interactive use, copy the sample to a temporary directory and run `.venv/bin/minionprobe patch "$work/project"` after configuring the model.
+The local HTTP mock exercises the 0.1.27 SDK and passed 7/7 scenarios. DeepSeek Flash passed 4/4 live cases, including a two-turn SQLite session and both decisions on temporary files. For interactive use, copy the sample to a temporary directory and run `.venv/bin/minionprobe patch "$work/project"` after configuring the model.
 
 [Building blocks tested](https://github.com/erick785/minionprobe/blob/main/BUILDING_BLOCKS_TESTED.md) · [What we learned](https://github.com/erick785/minionprobe/blob/main/WHAT_WE_LEARNED.md) · [Reproductions](https://github.com/erick785/minionprobe/blob/main/BUG_REPORTS_AND_FIXES.md)
 

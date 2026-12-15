@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from openminion import APIRuntime
@@ -190,7 +191,15 @@ def open_probe_runtime(
             action_policy_mode=action_policy_mode,
         )
 
-        runtime = APIRuntime.from_config_path(
+        runtime_class = APIRuntime
+        if (
+            effective_settings.provider == "openai"
+            and urlsplit(effective_settings.base_url).hostname == "api.deepseek.com"
+        ):
+            from minionprobe.deepseek import DeepSeekRuntime
+
+            runtime_class = DeepSeekRuntime
+        runtime = runtime_class.from_config_path(
             str(config_path),
             home_root=resolved_home,
             logging_mode="interactive",
