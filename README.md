@@ -31,11 +31,20 @@ cp -R examples/broken_agent_project "$work/demo space"
 .venv/bin/minionprobe patch "$work/demo space" --mock
 ```
 
-The last command prompts in a terminal. Review the target and JSON merge before answering. A refusal exits **5**. For scripts, `--reject` or `--approve` chooses the decision explicitly. The four-step demo scripts both decisions in a temporary copy that is removed on exit.
+- **Read-only inspection:** Inspects config, SQLite snapshots, and traces without touching live databases.
+- **Guarded writes:** Requires human approval before writing (refusal exits **5**), backed by a private backup and atomic replacement.
+- **Honest verdicts:** No silent fake fallback—unvalidated model replies drop to `Static Fallback`, which fails `demo`.
 
-- **Read scope.** Static checks inspect the selected config, database snapshots and up to 50 JSONL files. Symlinks and pending WAL or rollback journals can prevent inspection. Close writers and retry skipped files. Healthy means the local checks passed. It does not test credentials or endpoint reachability.
-- **Write scope.** The model supplies a one-use proposal ID. MinionProbe checks the path and original SHA-256, validates the proposed JSON, creates a unique private backup beside the file and uses atomic replacement. Pause other writers before patching. Approval also authorizes clearing listed inline keys. Set the corresponding environment variables first. The backup contains the old secrets. Keep it private.
-- **Failure handling.** Patch exits 2 for invalid input, 3 for unreadable JSON, 4 for findings without a valid repair, 5 for refusal and 6 for unverified execution or re-check. Inspect the target and backup before retrying. Diagnosis reports project health separately from command success. After both tools run, an invalid verdict can trigger one explicitly labeled, tool-free synthesis retry. `Static Fallback` means no model verdict passed validation. Demo treats fallback as failure.
+<details>
+<summary>Safety & Exit Code Details</summary>
+
+- **Interactive vs. scripted approval:** `patch` prompts in a terminal so you can review the target path and JSON merge before answering. For scripts, `--reject` or `--approve` chooses the decision explicitly. The four-step `demo` scripts both decisions in a temporary copy that is removed on exit.
+- **Read scope & limits:** Static checks inspect the selected config, database snapshots, and up to 50 JSONL files. Symlinks and pending WAL or rollback journals can prevent inspection; close active writers and retry skipped files. `Healthy` means local static checks passed—it does not test credentials or endpoint reachability.
+- **Write scope & backup secrets:** The model supplies a one-use proposal ID. MinionProbe checks the path and original SHA-256, validates the proposed JSON, creates a unique private (`0600`) backup beside the file, and uses atomic replacement. Pause other writers before patching. Approval also authorizes clearing listed inline keys—set the corresponding environment variables first, and keep the backup private because it contains the old secrets.
+- **Patch exit codes:** `2` invalid input · `3` unreadable JSON · `4` findings without a valid repair · `5` refusal · `6` unverified execution or re-check (inspect the target and backup before retrying).
+- **Diagnosis retries & fallback:** Diagnosis reports project health separately from command success. After both tools run, an invalid verdict can trigger one explicitly labeled, tool-free synthesis retry. `Static Fallback` means no model verdict passed validation, and `demo` treats fallback as failure.
+
+</details>
 
 ## Live inference
 
