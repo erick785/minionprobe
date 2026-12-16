@@ -13,7 +13,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v
 ```
 
-**Verified locally** on Python 3.13.5 and `openminion==0.1.27`. The local HTTP mock passed **7/7** scenarios. Pytest passed **31 tests** and skipped the Python 3.14-only repro. The [DeepSeek Flash run](BUILDING_BLOCKS_TESTED.md#deepseek-verification) passed **4/4 live cases**.
+**Verified locally** on Python 3.13.5 and `openminion==0.1.27`. The local HTTP mock passed **7/7** scenarios. Pytest passed **32 tests** and skipped the Python 3.14-only repro. The [DeepSeek Flash run](BUILDING_BLOCKS_TESTED.md#deepseek-verification) passed **4/4 live cases**.
 
 | Demo step | Result on the disposable fixture |
 |---|---|
@@ -21,30 +21,6 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 | Reject | SHA-256 prefix unchanged at `62c37121ff9b` |
 | Approve | Backup verified, new prefix `4b37f622db41`, static checks healthy |
 | Regress | Tool use, typed output, session resume, deny/allow, Unicode and HTTP 500 |
-
-## Try a project
-
-```bash
-.venv/bin/minionprobe diagnose examples/broken_agent_project --static-only
-work=$(mktemp -d)
-cp -R examples/broken_agent_project "$work/demo space"
-.venv/bin/minionprobe patch "$work/demo space" --mock
-```
-
-- **Read-only inspection:** Inspects config, SQLite snapshots, and traces without touching live databases.
-- **Guarded writes:** Requires human approval before writing (refusal exits **5**), backed by a private backup and atomic replacement.
-- **Honest verdicts:** No silent fake fallback—unvalidated model replies drop to `Static Fallback`, which fails `demo`.
-
-<details>
-<summary>Safety & Exit Code Details</summary>
-
-- **Interactive vs. scripted approval:** `patch` prompts in a terminal so you can review the target path and JSON merge before answering. For scripts, `--reject` or `--approve` chooses the decision explicitly. The four-step `demo` scripts both decisions in a temporary copy that is removed on exit.
-- **Read scope & limits:** Static checks inspect the selected config, database snapshots, and up to 50 JSONL files. Symlinks and pending WAL or rollback journals can prevent inspection; close active writers and retry skipped files. `Healthy` means local static checks passed—it does not test credentials or endpoint reachability.
-- **Write scope & backup secrets:** The model supplies a one-use proposal ID. MinionProbe checks the path and original SHA-256, validates the proposed JSON, creates a unique private (`0600`) backup beside the file, and uses atomic replacement. Pause other writers before patching. Approval also authorizes clearing listed inline keys—set the corresponding environment variables first, and keep the backup private because it contains the old secrets.
-- **Patch exit codes:** `2` invalid input · `3` unreadable JSON · `4` findings without a valid repair · `5` refusal · `6` unverified execution or re-check (inspect the target and backup before retrying).
-- **Diagnosis retries & fallback:** Diagnosis reports project health separately from command success. After both tools run, an invalid verdict can trigger one explicitly labeled, tool-free synthesis retry. `Static Fallback` means no model verdict passed validation, and `demo` treats fallback as failure.
-
-</details>
 
 ## Live inference
 
