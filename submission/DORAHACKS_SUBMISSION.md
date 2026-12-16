@@ -2,7 +2,7 @@
 
 **Inspect an OpenMinion project, approve a specific repair and verify the result.**
 
-[Source and setup](https://github.com/erick785/minionprobe) · [Video (61s)](https://x.com/yerick785/status/2133105259786760336) · Live model: deepseek-flash
+[Source and setup](https://github.com/erick785/minionprobe) · [Official PR (#217)](https://github.com/cortensor/community-projects/pull/217) · [Video (61s)](https://x.com/yerick785/status/2133105259786760336) · Live model: deepseek-flash
 
 A typo in an approval policy can silently change how an agent behaves. MinionProbe checks the original configuration, snapshots local SQLite databases and summarizes trace issues. The OpenMinion 0.1.27 agent uses read tools to produce a typed verdict. A separate write tool accepts one proposal ID. The operator can reject the repair and compare hashes, or approve a backed-up change and inspect the re-check.
 
