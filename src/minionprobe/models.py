@@ -205,6 +205,8 @@ class PatchProposal(BaseModel):
     summary: str
     patch_updates: dict[str, Any] = Field(default_factory=dict)
     key_envs: list[str] = Field(default_factory=list)
+    before_status: str = ""
+    before_findings: int = 0
 
 
 class PatchExecutionResult(BaseModel):
@@ -222,6 +224,10 @@ class PatchExecutionResult(BaseModel):
     recheck: str | None = None
     verified: bool = False
     changes: list[str] = Field(default_factory=list)
+    field_diffs: list[dict[str, str]] = Field(default_factory=list)
+    before_status: str | None = None
+    before_findings: int | None = None
+    after_findings: int | None = None
     run_id: str | None = None
     session_id: str | None = None
     note: str = ""

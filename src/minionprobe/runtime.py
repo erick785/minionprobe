@@ -144,6 +144,26 @@ def validate_outputs(root: Path, *paths: Path | None, sources: tuple[Path, ...] 
 
 
 @contextmanager
+def _bypass_proxy_for_loopback() -> Iterator[None]:
+    """Ensure local mock HTTP calls to 127.0.0.1 bypass shell proxy env vars."""
+    saved = {k: os.environ.get(k) for k in ("NO_PROXY", "no_proxy")}
+    try:
+        for key in ("NO_PROXY", "no_proxy"):
+            existing = [p.strip() for p in (os.environ.get(key) or "").split(",") if p.strip()]
+            for host in ("127.0.0.1", "localhost"):
+                if host not in existing:
+                    existing.append(host)
+            os.environ[key] = ",".join(existing)
+        yield
+    finally:
+        for key, prev in saved.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+
+
+@contextmanager
 def open_probe_runtime(
     *,
     settings: ProbeProviderSettings | None = None,
@@ -199,23 +219,30 @@ def open_probe_runtime(
             from minionprobe.deepseek import DeepSeekRuntime
 
             runtime_class = DeepSeekRuntime
-        runtime = runtime_class.from_config_path(
-            str(config_path),
-            home_root=resolved_home,
-            logging_mode="interactive",
-        )
-        try:
-            yield ManagedProbeRuntime(
-                runtime=runtime,
+        proxy_cm = _bypass_proxy_for_loopback() if use_mock else _null_context()
+        with proxy_cm:
+            runtime = runtime_class.from_config_path(
+                str(config_path),
                 home_root=resolved_home,
-                config_path=config_path,
-                settings=effective_settings,
-                mock_server=mock_server,
+                logging_mode="interactive",
             )
-        finally:
-            runtime.close()
+            try:
+                yield ManagedProbeRuntime(
+                    runtime=runtime,
+                    home_root=resolved_home,
+                    config_path=config_path,
+                    settings=effective_settings,
+                    mock_server=mock_server,
+                )
+            finally:
+                runtime.close()
     finally:
         if mock_server is not None:
             mock_server.stop()
         if temp_dir is not None:
             temp_dir.cleanup()
+
+
+@contextmanager
+def _null_context() -> Iterator[None]:
+    yield

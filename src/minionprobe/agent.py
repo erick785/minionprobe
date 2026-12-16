@@ -180,6 +180,65 @@ def run_agent_diagnosis(
     return report, output, meta
 
 
+_SECRET_KEY_PARTS = ("api_key", "secret", "token", "password", "credential")
+
+
+def _is_secret_field(field_path: str) -> bool:
+    leaf = field_path.rsplit(".", 1)[-1].lower()
+    return any(part in leaf for part in _SECRET_KEY_PARTS)
+
+
+def _format_diff_value(value: Any, *, is_secret: bool = False, env_hint: str = "") -> str:
+    if is_secret:
+        if isinstance(value, str) and value:
+            return '"<masked>"'
+        if value == "" and env_hint:
+            return f'"" (env: {env_hint})'
+    return json.dumps(value, ensure_ascii=False)
+
+
+def compute_safe_field_diffs(
+    original: dict[str, Any],
+    updated: dict[str, Any],
+    *,
+    prefix: str = "",
+) -> list[dict[str, str]]:
+    """Compute leaf-level before/after display diffs with automatic secret masking."""
+    diffs: list[dict[str, str]] = []
+    keys = sorted(set(original.keys()) | set(updated.keys()))
+    for key in keys:
+        path = f"{prefix}.{key}" if prefix else str(key)
+        old_present = key in original
+        new_present = key in updated
+        old_val = original.get(key)
+        new_val = updated.get(key)
+        if isinstance(old_val, dict) and isinstance(new_val, dict):
+            diffs.extend(compute_safe_field_diffs(old_val, new_val, prefix=path))
+            continue
+        if old_present == new_present and old_val == new_val:
+            continue
+        secret = _is_secret_field(path)
+        env_hint = ""
+        if secret and new_val == "" and isinstance(original.get("api_key_env"), str):
+            env_hint = original["api_key_env"].strip()
+        diffs.append(
+            {
+                "field": path,
+                "before": (
+                    _format_diff_value(old_val, is_secret=secret)
+                    if old_present
+                    else "<unset>"
+                ),
+                "after": (
+                    _format_diff_value(new_val, is_secret=secret, env_hint=env_hint)
+                    if new_present
+                    else "<removed>"
+                ),
+            }
+        )
+    return diffs
+
+
 def build_default_patch_proposal(report: ProjectDiagnosticReport) -> PatchProposal | None:
     if not report.config_path or not report.config_sha256 or not report.suggested_patches:
         return None
@@ -194,6 +253,8 @@ def build_default_patch_proposal(report: ProjectDiagnosticReport) -> PatchPropos
         summary=", ".join(item["field"] for item in report.suggested_patches),
         patch_updates=updates,
         key_envs=[f.recommendation for f in report.findings if f.code == "HARDCODED_API_KEY"],
+        before_status=report.overall_status,
+        before_findings=len(report.findings),
     )
 
 
@@ -212,7 +273,9 @@ def run_guarded_patch(
     proposal._used = True
     bound = proposal.model_copy(deep=True)
     target = Path(bound.target_path)
+    original_data = json.loads(checked_original(bound))
     content = prepare_patch(bound)
+    planned_diffs = compute_safe_field_diffs(original_data, json.loads(content))
     backup = None
 
     def write() -> None:
@@ -313,6 +376,10 @@ def run_guarded_patch(
         recheck=recheck.overall_status if recheck else None,
         verified=verified,
         changes=bound.summary.split(", ") if applied else [],
+        field_diffs=planned_diffs if applied else [],
+        before_status=bound.before_status or None,
+        before_findings=bound.before_findings if bound.before_status else None,
+        after_findings=len(recheck.findings) if recheck is not None else None,
         run_id=turn.run_id if turn else None,
         session_id=agent.session_id,
         note=note,

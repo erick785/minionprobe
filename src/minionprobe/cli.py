@@ -20,9 +20,12 @@ from minionprobe.config import load_provider_settings
 from minionprobe.inspector import inspect_environment, inspect_openminion_project
 from minionprobe.reporting import (
     regression_report_to_markdown,
+    render_demo_header,
+    render_demo_summary,
     render_diagnostic_report,
     render_patch_result,
     render_regression_report,
+    render_step_header,
     write_report_file,
 )
 
@@ -415,18 +418,29 @@ def demo(
         shutil.copytree(source_fixture, project, symlinks=True)
         trace = JsonlTraceWriter(trace_path)
         with open_probe_runtime(settings=settings, use_mock=mock) as managed:
-            console.print(Text(f"1 · Diagnose with {managed.settings.model}"))
+            env_info = inspect_environment()
+            render_demo_header(
+                console,
+                model=managed.settings.model,
+                openminion_version=env_info.openminion_version,
+                python_version=env_info.python_version,
+            )
+            render_step_header(console, 1, "Read-Only Diagnosis", "READ_ONLY", style="cyan")
             report, output, meta = run_agent_diagnosis(
                 managed=managed, target_project=project, trace=trace
             )
             render_diagnostic_report(console, report, output, meta)
             if meta["validation_fallback"]:
                 raise typer.Exit(1)
-            for allow, title in [(False, "2 · Scripted rejection"), (True, "3 · Scripted approval")]:
+            approve_result = None
+            for allow, step_num, title, tag, style in [
+                (False, 2, "ActionPolicy Rejection", "WRITE_SAFE · Safe No-Op", "yellow"),
+                (True, 3, "ActionPolicy Approval", "WRITE_SAFE · Backup + Atomic", "green"),
+            ]:
                 proposal = build_default_patch_proposal(report)
                 if not proposal:
                     raise ValueError("Demo requires a repairable fixture.")
-                console.print(title)
+                render_step_header(console, step_num, title, tag, style=style)
                 result = run_guarded_patch(
                     managed=managed,
                     proposal=proposal,
@@ -436,12 +450,28 @@ def demo(
                 render_patch_result(console, result)
                 if not result.verified or result.approved != allow or result.applied != allow:
                     raise typer.Exit(6)
-            console.print("4 · Regression")
+                if allow:
+                    approve_result = result
+            render_step_header(console, 4, "Regression Suite", "Durable Sessions", style="blue")
             regression = run_regression_suite(
                 managed=managed, suite=suite, target_project=project, trace_path=reg_trace
             )
             render_regression_report(console, regression)
             write_report_file(reg_md, regression_report_to_markdown(regression))
+            render_demo_summary(
+                console,
+                before_status=report.overall_status,
+                before_findings=len(report.findings),
+                after_status=(approve_result.recheck if approve_result and approve_result.recheck else "healthy"),
+                after_findings=(
+                    approve_result.after_findings
+                    if approve_result and approve_result.after_findings is not None
+                    else 0
+                ),
+                regression=regression,
+                trace_path=trace_path,
+                reg_trace_path=reg_trace,
+            )
             if regression.failed_cases:
                 raise typer.Exit(1)
 
