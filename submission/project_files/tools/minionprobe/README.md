@@ -1,6 +1,6 @@
 # MinionProbe
 
-Diagnose OpenMinion settings, review a proposed repair and check the resulting file. [Source](https://github.com/erick785/minionprobe) · [Video]({{DEMO_VIDEO_URL}}) · Model: {{LIVE_MODEL_NAME}} · [MIT](LICENSE)
+Diagnose OpenMinion settings, review a proposed repair and check the resulting file. [Source](https://github.com/erick785/minionprobe) · [Video (61s)](https://x.com/yerick785/status/2133105259786760336) · Model: deepseek-flash · [MIT](LICENSE)
 
 From the community repository root, run `cd tools/minionprobe`. From the standalone repository, start at its root.
 
@@ -24,5 +24,7 @@ cp -R examples/broken_agent_project "$work/project"
 ```
 
 Refusal exits 5. Approval clears listed inline keys. Configure their environment replacements first and protect the backup, which retains the original values.
+
+Upstream OpenMinion contributions: [Issue #1188](https://github.com/openminion/openminion/issues/1188) / [PR #1190](https://github.com/openminion/openminion/pull/1190) and [Issue #1189](https://github.com/openminion/openminion/issues/1189) / [PR #1191](https://github.com/openminion/openminion/pull/1191).
 
 [Building blocks](BUILDING_BLOCKS_TESTED.md) · [Feedback](WHAT_WE_LEARNED.md) · [Repros](BUG_REPORTS_AND_FIXES.md) · [Status](STATUS.md) · [Release](RELEASE.md) · [Project entry](PROJECTS.yml)

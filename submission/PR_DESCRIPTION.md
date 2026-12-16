@@ -1,6 +1,6 @@
 ## MinionProbe · Cortensor Hackathon #5
 
-[Source and quickstart](https://github.com/erick785/minionprobe) · [Demo]({{DEMO_VIDEO_URL}}) · Model: {{LIVE_MODEL_NAME}} · MIT
+[Source and quickstart](https://github.com/erick785/minionprobe) · [Demo (61s)](https://x.com/yerick785/status/2133105259786760336) · Model: deepseek-flash · MIT
 
 MinionProbe helps OpenMinion builders catch configuration mistakes and verify a repair. A read-only agent inspects a project. A second agent can submit one local proposal ID to the SDK's approval callback. The CLI compares hashes after refusal, then verifies the backup, replacement and static re-check after approval.
 

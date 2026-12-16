@@ -12,4 +12,4 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v
 ```
 
-After recording, fill `{{DEMO_VIDEO_URL}}` and `{{LIVE_MODEL_NAME}}` in the two submission drafts and the community README. Assemble into a fresh community checkout on the developer branch. Check the staged files, including the synthetic sessions database and `.env.example`. Exclude credentials, reports and backups. Follow the current upstream project registry convention. The assembler does not push or open a PR.
+The live demo video URL (`https://x.com/yerick785/status/2133105259786760336`) and live model (`deepseek-flash`) are populated in the submission drafts and community README. Assemble into a fresh community checkout on the developer branch. Check the staged files, including the synthetic sessions database and `.env.example`. Exclude credentials, reports and backups. Follow the current upstream project registry convention. The assembler does not push or open a PR.

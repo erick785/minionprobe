@@ -2,7 +2,7 @@
 
 Find broken OpenMinion settings, review a proposed repair, then prove what changed. The CLI checks the file hash after a refusal and verifies both the backup and the repaired configuration after approval.
 
-**[3-minute recording guide](submission/RECORDING.md)** · Live video awaiting publication · [SDK evidence](BUILDING_BLOCKS_TESTED.md) · [Upstream fixes](BUG_REPORTS_AND_FIXES.md)
+**[Watch the 61-second live demo](https://x.com/yerick785/status/2133105259786760336)** · [Recording guide](submission/RECORDING.md) · [SDK evidence](BUILDING_BLOCKS_TESTED.md) · [Upstream fixes](BUG_REPORTS_AND_FIXES.md)
 
 ```bash
 git clone https://github.com/erick785/minionprobe.git
@@ -13,7 +13,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v
 ```
 
-**Verified locally** on Python 3.13.5 and `openminion==0.1.27`. The local HTTP mock passed **7/7** scenarios. Pytest passed **32 tests** and skipped the Python 3.14-only repro. The [DeepSeek Flash run](BUILDING_BLOCKS_TESTED.md#deepseek-verification) passed **4/4 live cases**.
+**Verified locally** on Python 3.13.5 and `openminion==0.1.27`. The local HTTP mock passed **7/7** scenarios. Pytest passed **32 tests** and skipped the Python 3.14-only repro. The [DeepSeek Flash (`deepseek-flash`) run](BUILDING_BLOCKS_TESTED.md#deepseek-verification) passed **4/4 live cases**. Upstream OpenMinion contributions: [Issue #1188](https://github.com/openminion/openminion/issues/1188) / [PR #1190](https://github.com/openminion/openminion/pull/1190) and [Issue #1189](https://github.com/openminion/openminion/issues/1189) / [PR #1191](https://github.com/openminion/openminion/pull/1191).
 
 | Demo step | Result on the disposable fixture |
 |---|---|
