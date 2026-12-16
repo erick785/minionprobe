@@ -13,7 +13,7 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/pytest -v
 ```
 
-**Verified locally** on Python 3.13.5 and `openminion==0.1.27`. The local HTTP mock passed **7/7** scenarios. Pytest passed **32 tests** and skipped the Python 3.14-only repro. The [DeepSeek Flash run](BUILDING_BLOCKS_TESTED.md#deepseek-verification) passed **4/4 live cases**.
+**Verified locally** on Python 3.13.5 and `openminion==0.1.27`. The local HTTP mock passed **7/7** scenarios. Pytest passed **31 tests** and skipped the Python 3.14-only repro. The [DeepSeek Flash run](BUILDING_BLOCKS_TESTED.md#deepseek-verification) passed **4/4 live cases**.
 
 | Demo step | Result on the disposable fixture |
 |---|---|

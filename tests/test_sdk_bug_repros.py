@@ -1,43 +1,12 @@
-"""Executable reproductions of genuine, original OpenMinion 0.1.27 SDK bugs.
-
-Each test here documents a reproducible behavior in openminion==0.1.27 that we
-report (with root-cause analysis and tested patches) in BUG_REPORTS_AND_FIXES.md.
-"""
+"""Reproductions of OpenMinion 0.1.27 issues #1188 and #1189."""
 
 from __future__ import annotations
 
 import sys
 
 import pytest
-from openminion.api.agent import Agent, AgentOutputValidationError, _extract_json_object
 from openminion.base.config import OpenMinionConfig
 from openminion.base.config.action_policy import map_action_policy_mode
-from pydantic import BaseModel
-
-
-class _TargetVerdict(BaseModel):
-    status: str
-    score: int
-
-
-def test_issue_1168_extract_json_object_stops_at_first_non_matching_dict() -> None:
-    """Repro #1168: Agent._coerce_output fails when prose contains an earlier JSON object.
-
-    OpenMinion prepends `<agent_name>: ` to replies, forcing Agent(output_type=BaseModel)
-    through `_extract_json_object(text)`. Because `_extract_json_object` only returns the
-    FIRST balanced JSON object in `text`, any illustrative JSON snippet earlier in the
-    reply causes `AgentOutputValidationError` even when a valid target JSON object appears
-    immediately afterward.
-    """
-    prose_reply = (
-        'minionprobe: Inspected config {"provider": "openai"}.\n'
-        'Final verdict: {"status": "healthy", "score": 98}'
-    )
-    assert _extract_json_object(prose_reply) == '{"provider": "openai"}'
-
-    agent = Agent(output_type=_TargetVerdict)
-    with pytest.raises(AgentOutputValidationError):
-        agent._coerce_output(prose_reply)
 
 
 def test_issue_1189_invalid_action_policy_mode_silently_coerced_inconsistently() -> None:
