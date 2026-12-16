@@ -22,22 +22,27 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 | Approve | Backup verified, new prefix `4b37f622db41`, static checks healthy |
 | Regress | Tool use, typed output, session resume, deny/allow, Unicode and HTTP 500 |
 
-## Live inference
+## Run with a real LLM
 
-Copy `.env.example` to `.env` in the current directory and edit it. Set `OPENAI_API_KEY`, `OPENAI_BASE_URL` and `MODEL_NAME` for an endpoint supporting native tool calls and structured replies. CLI overrides take precedence over shell variables, then the selected `--env-file` or current directory's `.env`. Ollama and Cortensor have configuration examples only.
+Copy `.env.example` to `.env` and fill in the five verified [DeepSeek](https://api-docs.deepseek.com/) settings:
 
-For [DeepSeek](https://api-docs.deepseek.com/), put its key in the local `OPENAI_API_KEY` field and set these overrides together before running. Never send a DeepSeek key to the default OpenAI URL.
-
-```bash
-export MINIONPROBE_PROVIDER=openai
-export OPENAI_BASE_URL=https://api.deepseek.com/v1
-export MODEL_NAME=deepseek-flash
-export MINIONPROBE_TIMEOUT_SECONDS=150
-.venv/bin/minionprobe demo --live
-.venv/bin/minionprobe regress suites/live_model_regression.yaml --target examples/broken_agent_project
+```dotenv
+MINIONPROBE_PROVIDER=openai
+OPENAI_API_KEY=<your-deepseek-key>
+OPENAI_BASE_URL=https://api.deepseek.com/v1
+MODEL_NAME=deepseek-flash
+MINIONPROBE_TIMEOUT_SECONDS=150
 ```
 
-Live requests send prompts and tool observations to the configured provider. Use sanitized projects. The isolated SDK home contains runtime credentials and SQLite sessions until cleanup. Markdown/JSON reports and append-only JSONL traces go to `reports/`. Review identifiers and paths before sharing.
+Then run the full four-step live demo:
+
+```bash
+.venv/bin/minionprobe demo --live
+```
+
+- Works with any OpenAI-compatible model that supports native tool calls—never send a DeepSeek key to the default OpenAI URL.
+- Never commit `.env`, and review generated traces in `reports/` before sharing.
+- The Ollama and Cortensor entries in `.env.example` are sample configs only.
 
 ## Regression contracts
 
